@@ -287,7 +287,7 @@ pub fn prewarm(provider: &PostProcessProvider) {
     if !url.starts_with("http") {
         return;
     }
-    let Ok(client) = shared_client() else {
+    let Ok(client) = shared_client(&url) else {
         return;
     };
     tauri::async_runtime::spawn(async move {
