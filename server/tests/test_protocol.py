@@ -7,6 +7,7 @@ import unittest
 import subprocess
 import sys
 import time
+import types
 from unittest.mock import patch
 
 import numpy as np
@@ -194,6 +195,26 @@ class ProtocolTest(unittest.TestCase):
             resp = self.c.call({"Load": {}})
             self.assertEqual(resp["Loaded"]["arch"], "qwen3_asr")
             ensure.assert_called_once()
+            self.assertEqual(resp["Loaded"]["cold_load_wait_s"], srv.LOAD_WAIT_S)
+
+        self.set_loaded(True)
+        self.assertEqual(self.c.call({"Load": {}})["Loaded"]["cold_load_wait_s"], srv.LOAD_WAIT_S)
+
+    def test_hot_connection_keeps_cold_budget_after_idle_unload(self):
+        info = self.c.call({"Load": {}})["Loaded"]
+        self.assertEqual(info["cold_load_wait_s"], srv.LOAD_WAIT_S)
+        self.set_loaded(False)
+        self.assertEqual(self.c.call({"StreamBegin": {"run": {}}}), "Ok")
+        self.c.call({"Feed": {}}, np.zeros(SR // 5, np.float32))
+        ready = threading.Timer(0.05, lambda: self.set_loaded(True))
+        ready.start()
+        try:
+            result = self.c.call({"Finalize": {"want_language": True}})["Finalized"]
+            self.assertEqual(result["text"]["full"], f"{SR // 5} samples")
+            self.assertEqual(result["language"], "en")
+            self.assertEqual(srv.LIFE["busy"], 0)
+        finally:
+            ready.join()
 
     def test_lazy_stream_clears_waking_banner_and_skips_replay_previews(self):
         class TrackingStream:
@@ -248,8 +269,11 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(TrackingStream.instances[0].calls, [(SR // 10, False), (SR // 10, False)])
             self.assertEqual(srv.LIFE["busy"], 0)
 
-    def test_default_load_wait_leaves_decode_headroom(self):
-        self.assertEqual(srv.LOAD_WAIT_S, 75.0)
+    def test_default_load_wait_leaves_watchdog_and_client_decode_headroom(self):
+        self.assertEqual(srv.LOAD_WAIT_S, 300.0)
+        self.assertEqual(srv.LOAD_TIMEOUT_S, 360.0)
+        self.assertLessEqual(srv.LOAD_TIMEOUT_S - srv.LOAD_WAIT_S, 60.0)
+        self.assertGreaterEqual(srv.LOAD_TIMEOUT_S - srv.LOAD_WAIT_S, 15.0)
 
     def test_finalize_and_run_bound_load_wait(self):
         self.c.call({"Load": {}})
@@ -271,6 +295,146 @@ class ProtocolTest(unittest.TestCase):
 
 
 class BootLifecycleTest(unittest.TestCase):
+    def test_reload_waits_for_previous_engine_to_release_resources(self):
+        closing = threading.Event()
+        release = threading.Event()
+        constructed = threading.Event()
+
+        class ClosingEngine:
+            def close(self):
+                closing.set()
+                release.wait(5)
+
+        class NewEngine:
+            def __init__(self, **kwargs):
+                constructed.set()
+
+        with srv.LIFE_LOCK:
+            old_engine = srv.ENGINE
+            old_life = dict(srv.LIFE)
+            old_ready = srv.ENGINE_READY.is_set()
+            old_released = srv.ENGINE_RELEASED.is_set()
+            srv.ENGINE = ClosingEngine()
+            srv.LIFE.update(loading=False, busy=0)
+            srv.ENGINE_READY.set()
+            srv.ENGINE_RELEASED.set()
+        unload = threading.Thread(target=srv.unload_engine, args=("test",))
+        stream = None
+        try:
+            with patch.object(srv, "Engine", NewEngine), patch.object(srv, "Stream", FakeStream):
+                unload.start()
+                self.assertTrue(closing.wait(1))
+                stream = srv.LazyStream({})
+                self.assertEqual(stream.feed(np.zeros(SR // 5, np.float32))["Fed"]["text"]["tentative"],
+                                 srv.STATUS_WAKING)
+                self.assertFalse(constructed.wait(0.1))
+                release.set()
+                unload.join(2)
+                self.assertFalse(unload.is_alive())
+                self.assertTrue(srv.ENGINE_READY.wait(2))
+                self.assertTrue(constructed.is_set())
+                self.assertEqual(stream.finalize(False)["Finalized"]["text"]["full"], f"{SR // 5} samples")
+                self.assertEqual(srv.LIFE["busy"], 0)
+        finally:
+            release.set()
+            if unload.ident is not None:
+                unload.join(5)
+            if stream is not None:
+                stream.close()
+            with srv.LIFE_LOCK:
+                srv.ENGINE = old_engine
+                srv.LIFE.update(old_life)
+                (srv.ENGINE_READY.set if old_ready else srv.ENGINE_READY.clear)()
+                (srv.ENGINE_RELEASED.set if old_released else srv.ENGINE_RELEASED.clear)()
+
+    def test_npu_preview_load_runs_after_the_qwen_engine_is_ready(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class FakeQwen:
+            device = "GPU"
+            load_seconds = 0.1
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def transcribe(self, audio, **kwargs):
+                return {"text": ""}
+
+        class SlowNpu:
+            load_seconds = 0.2
+
+            def __init__(self, *args, **kwargs):
+                entered.set()
+                release.wait(5)
+
+            def transcribe(self, audio, **kwargs):
+                return {"text": "", "ids": []}
+
+        class FakeLexicon:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def refresh(self):
+                return None
+
+        fake_npu = types.SimpleNamespace(Qwen3AsrNPU=SlowNpu)
+        eng = None
+        try:
+            with patch.object(srv, "Qwen3AsrOV", FakeQwen), \
+                    patch.object(srv.sherpa_onnx.OnlineRecognizer, "from_paraformer",
+                                 return_value=object()), \
+                    patch.object(srv, "Lexicon", FakeLexicon), \
+                    patch.object(srv.os.path, "exists", return_value=False), \
+                    patch.object(srv.os.path, "isdir", return_value=True), \
+                    patch.object(srv.CFG, "draft_enabled", True), \
+                    patch.object(srv.CFG, "warmup", True), \
+                    patch.dict(sys.modules, {"qwen_npu": fake_npu}):
+                eng = srv.Engine(warm_up=False)
+                self.assertTrue(entered.wait(1), "background NPU load did not start")
+                self.assertIsNone(eng.npu)
+                release.set()
+                eng.npu_load.result(timeout=2)
+                self.assertIsInstance(eng.npu, SlowNpu)
+                eng.close()
+                eng = None
+
+                for client_waiting in (False, True):
+                    with self.subTest(client_waiting=client_waiting):
+                        entered.clear()
+                        release.clear()
+                        waiting = threading.Event()
+                        warmed = []
+
+                        def warmup(engine, should_continue=None):
+                            warmed.append(engine.npu is not None)
+
+                        with patch.object(srv.Engine, "warmup", warmup), \
+                                srv.cf.ThreadPoolExecutor(max_workers=1) as pool:
+                            future = pool.submit(
+                                srv.Engine, warm_up=True,
+                                should_warm_up=lambda: not waiting.is_set())
+                            try:
+                                self.assertTrue(entered.wait(1))
+                                if client_waiting:
+                                    waiting.set()
+                                    pending = future.result(timeout=2)
+                                    self.assertIsNone(pending.npu)
+                                    self.assertEqual(warmed, [])
+                                else:
+                                    with self.assertRaises(srv.cf.TimeoutError):
+                                        future.result(timeout=0.3)
+                                    release.set()
+                                    future.result(timeout=2)
+                                    self.assertEqual(warmed, [True])
+                            finally:
+                                release.set()
+                                future.result(timeout=5).close()
+        finally:
+            release.set()
+            if eng is not None:
+                eng.close()
+
     def test_boot_checks_busy_after_load_before_warming_up(self):
         seen = []
 
@@ -306,15 +470,16 @@ class BootLifecycleTest(unittest.TestCase):
                 (srv.ENGINE_READY.set if old_ready else srv.ENGINE_READY.clear)()
 
     def test_stuck_load_exits_process_via_watchdog(self):
-        result = subprocess.run(
-            [sys.executable, "-c",
-             "import threading; import asr_server as s; "
-             "s.LOAD_TIMEOUT_S = 0.05; "
-             "s.Engine = lambda **kw: threading.Event().wait(); "
-             "s._boot()"],
-            cwd=srv.ROOT, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 3, result.stderr.decode(errors="replace"))
-        self.assertIn(b"engine load exceeded", result.stderr)
+        for setup in ("s.Engine = lambda **kw: threading.Event().wait(); ",
+                      "s.ENGINE_RELEASED.clear(); "):
+            with self.subTest(setup=setup):
+                result = subprocess.run(
+                    [sys.executable, "-c",
+                     "import threading; import asr_server as s; "
+                     "s.LOAD_TIMEOUT_S = 0.05; " + setup + "s._boot()"],
+                    cwd=srv.ROOT, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 3, result.stderr.decode(errors="replace"))
+                self.assertIn(b"engine load exceeded", result.stderr)
 
 
 if __name__ == "__main__":

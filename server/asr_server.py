@@ -114,32 +114,38 @@ logging.basicConfig(
 log = logging.getLogger("asr")
 
 INFERENCE_TIMEOUT_S = 45.0
-LOAD_TIMEOUT_S = float(os.environ.get("VOICE_ASR_LOAD_TIMEOUT_S", "180"))
-# Leave ~15 s headroom for replay + GPU decode under Handy's 90 s REMOTE_DEADLINES.
-LOAD_WAIT_S = float(os.environ.get("VOICE_ASR_LOAD_WAIT_S", "75"))
+LOAD_TIMEOUT_S = float(os.environ.get("VOICE_ASR_LOAD_TIMEOUT_S", "360"))
+# Clients add this budget to their audio decode deadline. Keep it below the
+# process watchdog so a genuine hang still reaches the supervisor explicitly.
+LOAD_WAIT_S = float(os.environ.get("VOICE_ASR_LOAD_WAIT_S", "300"))
+LOAD_WAIT_S = min(LOAD_WAIT_S, max(1.0, LOAD_TIMEOUT_S - 15.0))
+
+
+def watchdog_call(label: str, timeout: float, fn, *args, exit_code: int, **kwargs):
+    finished = threading.Event()
+
+    def expired():
+        if finished.is_set():
+            return
+        log.critical("%s exceeded %.1fs; restarting the server process", label, timeout)
+        faulthandler.dump_traceback()
+        os._exit(exit_code)
+
+    timer = threading.Timer(timeout, expired)
+    timer.daemon = True
+    timer.start()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        finished.set()
+        timer.cancel()
 
 
 def inference_call(device, fn, audio, **kwargs):
     """A stuck native infer cannot be safely reset from another Python thread."""
     cpu = device.upper().startswith("CPU")
     timeout = max(300.0 if cpu else INFERENCE_TIMEOUT_S, len(audio) / SR * (20 if cpu else 3))
-    finished = threading.Event()
-
-    def expired():
-        if finished.is_set():
-            return
-        log.critical("%s inference exceeded %.1fs; restarting the server process", device, timeout)
-        faulthandler.dump_traceback()
-        os._exit(4)
-
-    timer = threading.Timer(timeout, expired)
-    timer.daemon = True
-    timer.start()
-    try:
-        return fn(audio, **kwargs)
-    finally:
-        finished.set()
-        timer.cancel()
+    return watchdog_call(f"{device} inference", timeout, fn, audio, exit_code=4, **kwargs)
 
 
 class Lexicon:
@@ -274,6 +280,7 @@ class Engine:
         # 2026.4 GPU plugin); passing the KV explicitly is just as fast for short units.
         self.qwen = Qwen3AsrOV(QWEN_DIR, device=CFG.final_device, cache_dir=CFG.cache_dir,
                                stateful=CFG.stateful_kv)
+        log.info("qwen model loaded in %.1fs", self.qwen.load_seconds)
         self.qwen_pool = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen")
         self.wait_lock = threading.Lock()
         self.finals_waiting = 0
@@ -297,22 +304,35 @@ class Engine:
         self.finals_running = 0
         self.npu = None
         self.npu_pool = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="npu")
+        self.npu_load = None
         if CFG.draft_enabled and os.path.isdir(NPU_DIR):
-            try:
-                from qwen_npu import Qwen3AsrNPU
-                self.npu = Qwen3AsrNPU(NPU_DIR, **NPU_OPTS)
-                inference_call("NPU warm-up", self.npu.transcribe, warm, max_new_tokens=4)
-            except Exception as e:
-                log.warning("NPU preview model unavailable: %s", str(e).splitlines()[0][:200])
-                self.npu = None
+            self.npu_load = self.npu_pool.submit(self._load_npu, warm)
         t_load = time.time() - t
         if warm_up and CFG.warmup:
+            # Idle prewarming includes NPU, but a waiting client must not wait for it.
+            while (self.npu_load is not None and not self.npu_load.done()
+                   and (should_warm_up is None or should_warm_up())):
+                time.sleep(0.1)
+            if self.npu_load is not None and self.npu_load.done():
+                self.npu_load.result()
             if should_warm_up is None or should_warm_up():
                 self.warmup(should_continue=should_warm_up)
             else:
                 log.info("warm-up skipped: client waiting")
         log.info("engine ready in %.1fs (load %.1fs; qwen device=%s, npu previews=%s, punct=%s)", time.time() - t,
                  t_load, self.qwen.device, bool(self.npu), bool(self.punct))
+
+    def _load_npu(self, warm: np.ndarray):
+        try:
+            from qwen_npu import Qwen3AsrNPU
+            npu = watchdog_call("NPU preview model load", LOAD_TIMEOUT_S, Qwen3AsrNPU,
+                                NPU_DIR, exit_code=3, **NPU_OPTS)
+            inference_call("NPU warm-up", npu.transcribe, warm, max_new_tokens=4)
+            self.npu = npu
+            log.info("NPU preview model ready in %.1fs", npu.load_seconds)
+        except Exception as e:
+            log.warning("NPU preview model unavailable: %s", str(e).splitlines()[0][:200])
+            self.npu = None
 
     def warmup(self, should_continue=None):
         """Run the real request path (hotword prefix cache, NPU preview + rollback, speculative final,
@@ -445,6 +465,8 @@ class Engine:
 
 ENGINE: Engine | None = None
 ENGINE_READY = threading.Event()
+ENGINE_RELEASED = threading.Event()
+ENGINE_RELEASED.set()
 LIFE_LOCK = threading.Lock()
 LIFE = {"loading": False, "busy": 0, "last_use": time.time(), "reason": None}
 
@@ -453,39 +475,29 @@ def touch():
     LIFE["last_use"] = time.time()
 
 
-def ensure_engine():
+def ensure_engine(warm_up: bool = False):
     """Start loading the models unless they are loaded or loading."""
     with LIFE_LOCK:
         if ENGINE is not None or LIFE["loading"]:
             return
         LIFE["loading"] = True
-    threading.Thread(target=_boot, name="boot", daemon=True).start()
+    threading.Thread(target=_boot, args=(warm_up,), name="boot", daemon=True).start()
 
 
-def _boot():
+def _boot(warm_up: bool = True):
     global ENGINE
-    finished = threading.Event()
+    def load():
+        # A previous engine may still be closing its background NPU load.
+        ENGINE_RELEASED.wait()
+        return Engine(warm_up=warm_up, should_warm_up=lambda: LIFE["busy"] == 0)
 
-    def expired():
-        if finished.is_set():
-            return
-        log.critical("engine load exceeded %.1fs; restarting the server process", LOAD_TIMEOUT_S)
-        faulthandler.dump_traceback()
-        os._exit(3)
-
-    timer = threading.Timer(LOAD_TIMEOUT_S, expired)
-    timer.daemon = True
-    timer.start()
     try:
         # Check LIFE["busy"] after model load (not before): a client that began dictating while
         # models were loading skips the warm-up so its own request gets the GPU immediately.
-        eng = Engine(warm_up=True, should_warm_up=lambda: LIFE["busy"] == 0)
+        eng = watchdog_call("engine load", LOAD_TIMEOUT_S, load, exit_code=3)
     except Exception:
         log.critical("engine failed:\n%s", traceback.format_exc())
         os._exit(3)  # the supervisor restarts the server
-    finally:
-        finished.set()
-        timer.cancel()
     with LIFE_LOCK:
         ENGINE = eng
         LIFE["loading"] = False
@@ -501,10 +513,16 @@ def unload_engine(reason: str) -> bool:
             return False
         eng, ENGINE = ENGINE, None
         ENGINE_READY.clear()
+        ENGINE_RELEASED.clear()
         LIFE["reason"] = reason
-    eng.close()
-    del eng
-    gc.collect()
+    try:
+        eng.close()
+        del eng
+        gc.collect()
+    except Exception:
+        log.critical("engine unload failed:\n%s", traceback.format_exc())
+        os._exit(3)
+    ENGINE_RELEASED.set()
     log.info("engine unloaded (%s)", reason)
     return True
 
@@ -528,7 +546,7 @@ def lifecycle():
                     unload_engine(f"idle {idle / 3600:.1f} h")
             elif LIFE["reason"] == "night" and not LIFE["loading"] and not in_night():
                 log.info("offline window over: reloading")
-                ensure_engine()
+                ensure_engine(warm_up=True)
         except Exception:
             log.error("lifecycle: %s", traceback.format_exc())
 
@@ -542,7 +560,7 @@ def acquire_engine(timeout: float) -> Engine | None:
 
 class LazyStream:
     """A recording that may begin while the models are unloaded: audio is buffered until they are
-    loaded again (~15 s), then replayed into a real Stream. Holds a busy count so nothing unloads mid-use."""
+    loaded again, then replayed into a real Stream. Holds a busy count so nothing unloads mid-use."""
 
     WAKING = CFG.legacy_status_text or STATUS_WAKING
 
@@ -1136,13 +1154,16 @@ def status_info() -> dict:
     return {"label": CFG.label, "device_id": CFG.device_id, "description": DEVICE["description"],
             "loaded": ENGINE_READY.is_set() and ENGINE is not None, "loading": bool(life["loading"]),
             "idle_s": round(time.time() - life["last_use"], 1), "openvino": openvino.get_version(),
-            "final_device": CFG.final_device, "draft": CFG.draft_enabled}
+            "final_device": CFG.final_device, "draft": CFG.draft_enabled,
+            "load_wait_s": LOAD_WAIT_S, "load_timeout_s": LOAD_TIMEOUT_S}
 
 
 def loaded_info() -> dict:
     return {"arch": "qwen3_asr", "variant": f"qwen3-asr-1.7b@{CFG.device_id}",
             "backend": f"{CFG.device_id}-openvino",
             "device": DEVICE["description"], "on_gpu": False,
+            # The client caches this for the connection, including after an idle unload.
+            "cold_load_wait_s": LOAD_WAIT_S,
             "capabilities": {"native_sample_rate": SR, "languages": list(LANG_NAMES.keys()),
                              "translate_target_languages": [], "max_timestamp_kind": "None",
                              "supports_language_detect": True, "supports_translate": False,
@@ -1212,7 +1233,7 @@ class Handler(socketserver.StreamRequestHandler):
                         # Never block the client handshake on a cold model load; StreamBegin/LazyStream
                         # buffers audio and shows a waking banner while the models load in the background.
                         touch()
-                        ensure_engine()
+                        ensure_engine(warm_up=False)
                         loaded = True
                         resp = {"Loaded": loaded_info()}
                     elif k == "AuditQuery":
@@ -1280,7 +1301,7 @@ def main():
         LIFE["reason"] = "night"
         log.info("offline window: models load at %02d:00 or on the first request", NIGHT_END)
     else:
-        ensure_engine()
+        ensure_engine(warm_up=True)
     threading.Thread(target=lifecycle, name="lifecycle", daemon=True).start()
     srv.serve_forever()
 

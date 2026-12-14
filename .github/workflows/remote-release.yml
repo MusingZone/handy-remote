@@ -18,6 +18,10 @@ on:
         description: "Publish as a prerelease (installed copies do not update to it)"
         type: boolean
         default: true
+      build_only:
+        description: "Upload signed assets without creating a release"
+        type: boolean
+        default: false
 
 concurrency:
   group: remote-release
@@ -182,6 +186,7 @@ jobs:
           retention-days: 14
 
       - name: Publish release
+        if: ${{ !inputs.build_only }}
         shell: pwsh
         env:
           PRERELEASE: ${{ inputs.prerelease }}

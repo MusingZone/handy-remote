@@ -93,6 +93,11 @@ const REMOTE_DEADLINES: Deadlines = Deadlines {
     run_floor: Duration::from_secs(90),
     audio_factor: 6.0,
 };
+/// A remote server remains the authority on its own cold-load budget, but a
+/// malformed peer must not make the client wait effectively forever.
+const MAX_REMOTE_COLD_LOAD_WAIT: Duration = Duration::from_secs(900);
+/// Leave room for the buffered replay before the audio-scaled decode deadline.
+const REMOTE_COLD_LOAD_HEADROOM: Duration = Duration::from_secs(15);
 
 impl Deadlines {
     fn for_device(on_gpu: bool) -> Self {
@@ -629,6 +634,16 @@ impl Failure {
             Failure::Crashed(_) | Failure::Hung(_) | Failure::Backend(_)
         )
     }
+
+    fn cold_load_timeout(&self) -> bool {
+        matches!(
+            self,
+            Failure::Backend(message)
+                if message
+                    .to_ascii_lowercase()
+                    .contains("models did not load in time")
+        )
+    }
 }
 
 impl fmt::Display for Failure {
@@ -965,6 +980,42 @@ impl Owner {
         }
     }
 
+    fn cold_load_wait(&self) -> Duration {
+        let Some(seconds) = self
+            .worker
+            .as_ref()
+            .filter(|worker| worker.remote)
+            .and_then(|worker| worker.info.as_ref())
+            .and_then(|info| info.cold_load_wait_s)
+        else {
+            return Duration::ZERO;
+        };
+        if !seconds.is_finite() || seconds < 0.0 {
+            warn!("Remote server reported an invalid cold-load budget: {seconds}");
+            return Duration::ZERO;
+        }
+        if seconds == 0.0 {
+            return Duration::ZERO;
+        }
+        let max_seconds = MAX_REMOTE_COLD_LOAD_WAIT.as_secs_f64();
+        if seconds > max_seconds {
+            warn!("Remote server cold-load budget {seconds}s exceeds {max_seconds}s; clamping it");
+        }
+        Duration::from_secs_f64(seconds.min(max_seconds)) + REMOTE_COLD_LOAD_HEADROOM
+    }
+
+    fn run_deadline(&self, samples: usize) -> Duration {
+        self.deadlines()
+            .run(samples)
+            .saturating_add(self.cold_load_wait())
+    }
+
+    fn finalize_deadline(&self, samples: usize) -> Duration {
+        self.deadlines()
+            .audio(samples)
+            .saturating_add(self.cold_load_wait())
+    }
+
     fn worker_on_gpu(&self) -> bool {
         self.worker
             .as_ref()
@@ -1039,6 +1090,7 @@ impl Owner {
             options: run.clone(),
         };
         let mut retried = false;
+        let mut cold_load_retried = false;
         loop {
             if self.shared.cancelled_since(epoch) {
                 return Err(EngineError::Cancelled);
@@ -1046,7 +1098,7 @@ impl Owner {
             // A respawn here runs under the load deadline; the run's own
             // deadline starts only once the model is loaded.
             self.ensure_worker()?;
-            let deadline = self.deadlines().run(pcm.len());
+            let deadline = self.run_deadline(pcm.len());
             match self.call_work(&request, Some(pcm), deadline, epoch) {
                 Ok(Response::Transcript(transcript)) => {
                     self.run_succeeded();
@@ -1054,7 +1106,18 @@ impl Owner {
                 }
                 Ok(other) => return Err(unexpected(&other).into()),
                 Err(failure) if failure.worker_lost() => {
+                    let retry_cold_load = failure.cold_load_timeout()
+                        && self.worker.as_ref().is_some_and(|worker| worker.remote);
+                    let was_cold_load_retry = cold_load_retried;
                     let on_gpu = self.worker_lost("transcription", &failure);
+                    if retry_cold_load {
+                        if was_cold_load_retry {
+                            return Err(failure.into());
+                        }
+                        cold_load_retried = true;
+                        warn!("Remote model is still waking; retrying the full recording once");
+                        continue;
+                    }
                     let pinned = self.spec.as_ref().is_some_and(LoadSpec::pinned);
                     let failed_on_cpu =
                         !on_gpu && matches!(failure, Failure::Hung(_) | Failure::Backend(_));
@@ -1205,7 +1268,7 @@ impl Owner {
         if self.worker.is_none() {
             return stream_failure(stream.remote, "transcription worker disconnected".into());
         }
-        let deadline = self.deadlines().audio(ms_to_samples(stream.pending_ms));
+        let deadline = self.finalize_deadline(ms_to_samples(stream.pending_ms));
         let started = Instant::now();
         match self.call_work(&Request::Finalize { want_language }, None, deadline, epoch) {
             Ok(Response::Finalized {
@@ -1239,6 +1302,13 @@ impl Owner {
                     self.worker = None;
                 }
                 stream_failure(stream.remote, message)
+            }
+            Err(failure) if stream.remote && failure.cold_load_timeout() => {
+                self.worker_lost("stream finalize while warming", &failure);
+                warn!(
+                    "Remote model was still waking at stream finalize; retrying the saved recording in batch once"
+                );
+                Ok(None)
             }
             Err(failure) => {
                 self.worker_lost("stream finalize", &failure);
@@ -1345,6 +1415,10 @@ impl Worker {
     /// Start a worker process. A `cpu_only` worker never registers a GPU
     /// backend.
     fn spawn(cpu_only: bool) -> Result<Self, StartFailure> {
+        #[cfg(test)]
+        if let Some(worker) = unit_tests::take_scripted_worker() {
+            return Ok(worker);
+        }
         // Fork: with remote recognition the worker is a command that carries the protocol to
         // the server (`remote.rs`). There is deliberately no local fallback while it is on.
         #[cfg(not(test))]
@@ -1702,6 +1776,15 @@ fn forward_worker_log(line: &str) {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SCRIPTED_WORKERS: RefCell<VecDeque<Worker>> = RefCell::new(VecDeque::new());
+    }
+
+    pub(super) fn take_scripted_worker() -> Option<Worker> {
+        SCRIPTED_WORKERS.with(|workers| workers.borrow_mut().pop_front())
+    }
 
     #[test]
     fn remote_stream_failure_does_not_retry_the_same_server_in_batch() {
@@ -1715,6 +1798,297 @@ mod unit_tests {
         ));
         assert_eq!(REMOTE_DEADLINES.audio(0), Duration::from_secs(90));
         assert_eq!(REMOTE_DEADLINES.run(16_000 * 30), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn only_known_cold_load_backend_errors_are_recoverable() {
+        assert!(
+            Failure::Backend("ASR server: the models did not load in time".into())
+                .cold_load_timeout()
+        );
+        assert!(
+            Failure::Backend("another server: ASR MODELS DID NOT LOAD IN TIME".into())
+                .cold_load_timeout()
+        );
+        assert!(!Failure::Backend("GPU stalled".into()).cold_load_timeout());
+        assert!(!Failure::Remote("the models did not load in time".into()).cold_load_timeout());
+    }
+
+    #[test]
+    fn remote_cold_load_budget_is_added_to_terminal_work_deadlines() {
+        let shared = Arc::new(Shared::default());
+        let mut owner = Owner {
+            shared,
+            worker: Some(dummy_worker(true, false)),
+            spec: None,
+            stream: None,
+            unloads_done: 0,
+            gpu_backend_error: false,
+        };
+        owner
+            .worker
+            .as_mut()
+            .unwrap()
+            .info
+            .as_mut()
+            .unwrap()
+            .cold_load_wait_s = Some(300.0);
+
+        assert_eq!(owner.cold_load_wait(), Duration::from_secs(315));
+        assert_eq!(
+            owner.finalize_deadline(16_000 * 5),
+            REMOTE_DEADLINES.audio(16_000 * 5) + Duration::from_secs(315)
+        );
+        assert_eq!(
+            owner.run_deadline(16_000 * 5),
+            REMOTE_DEADLINES.run(16_000 * 5) + Duration::from_secs(315)
+        );
+
+        for (seconds, expected) in [
+            (None, Duration::ZERO),
+            (Some(0.0), Duration::ZERO),
+            (Some(-1.0), Duration::ZERO),
+            (Some(f64::NAN), Duration::ZERO),
+            (Some(f64::INFINITY), Duration::ZERO),
+            (Some(0.25), Duration::from_millis(15_250)),
+            (
+                Some(10_000.0),
+                MAX_REMOTE_COLD_LOAD_WAIT + REMOTE_COLD_LOAD_HEADROOM,
+            ),
+            (
+                Some(f64::MAX),
+                MAX_REMOTE_COLD_LOAD_WAIT + REMOTE_COLD_LOAD_HEADROOM,
+            ),
+        ] {
+            owner
+                .worker
+                .as_mut()
+                .unwrap()
+                .info
+                .as_mut()
+                .unwrap()
+                .cold_load_wait_s = seconds;
+            assert_eq!(owner.cold_load_wait(), expected, "budget {seconds:?}");
+        }
+
+        owner.worker = Some(dummy_worker(false, false));
+        owner
+            .worker
+            .as_mut()
+            .unwrap()
+            .info
+            .as_mut()
+            .unwrap()
+            .cold_load_wait_s = Some(300.0);
+        assert_eq!(owner.cold_load_wait(), Duration::ZERO);
+    }
+
+    type SeenRequests = Arc<Mutex<Vec<(&'static str, Vec<f32>)>>>;
+
+    fn scripted_remote_owner(
+        replies: Vec<Response>,
+    ) -> (Owner, SeenRequests, Vec<thread::JoinHandle<()>>) {
+        let seen: SeenRequests = Arc::new(Mutex::new(Vec::new()));
+        let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let mut threads = Vec::new();
+        for _ in 0..3 {
+            let mut worker = dummy_worker(true, false);
+            let info = worker.info.clone().unwrap();
+            let (requests_tx, requests) = mpsc::channel::<Vec<u8>>();
+            let (response_tx, responses) = mpsc::channel();
+            *lock(&worker.control.stdin) = Some(requests_tx);
+            worker.responses = responses;
+            let seen = Arc::clone(&seen);
+            let replies = Arc::clone(&replies);
+            threads.push(thread::spawn(move || {
+                while let Ok(frame) = requests.recv() {
+                    let (request, pcm): (Request, _) =
+                        read_message(&mut frame.as_slice()).unwrap().unwrap();
+                    lock(&seen).push((request_name(&request), pcm));
+                    let response = match request {
+                        Request::Hello { .. } => Response::Hello { devices: None },
+                        Request::Load { .. } => Response::Loaded(info.clone()),
+                        Request::StreamBegin { .. } | Request::StreamReset => Response::Ok,
+                        Request::Run { .. } | Request::Finalize { .. } => lock(&replies)
+                            .pop_front()
+                            .expect("scripted terminal response"),
+                        Request::Feed => panic!("unexpected feed"),
+                    };
+                    if response_tx.send(response).is_err() {
+                        break;
+                    }
+                }
+            }));
+            SCRIPTED_WORKERS.with(|workers| workers.borrow_mut().push_back(worker));
+        }
+        let mut owner = Owner {
+            shared: Arc::new(Shared::default()),
+            worker: None,
+            spec: None,
+            stream: None,
+            unloads_done: 0,
+            gpu_backend_error: false,
+        };
+        owner
+            .load(LoadSpec {
+                path: "remote-test-model".into(),
+                backend: Backend::Auto,
+                device: DeviceSelector::Auto,
+            })
+            .unwrap();
+        (owner, seen, threads)
+    }
+
+    fn finish_scripted_owner(owner: Owner, threads: Vec<thread::JoinHandle<()>>) {
+        drop(owner);
+        SCRIPTED_WORKERS.with(|workers| workers.borrow_mut().clear());
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    fn start_scripted_stream(owner: &mut Owner) {
+        owner
+            .stream_begin(
+                ActiveStream {
+                    id: 1,
+                    epoch: 0,
+                    closed: Arc::new(AtomicBool::new(false)),
+                    on_progress: Box::new(|_| {}),
+                    pending_ms: 0,
+                    remote: false,
+                    failure: None,
+                },
+                &RunOptions::default(),
+                &StreamOptions::default(),
+            )
+            .unwrap();
+    }
+
+    fn cold_timeout_response() -> Response {
+        Response::BackendError("ASR server: the models did not load in time".into())
+    }
+
+    #[test]
+    fn cold_stream_then_batch_retry_preserves_audio_and_bounds_requests() {
+        let transcript: Transcript = serde_json::from_value(serde_json::json!({
+            "text": "recovered",
+            "raw_text": "recovered",
+            "language": null,
+            "timestamp_kind": "None",
+            "segments": []
+        }))
+        .unwrap();
+        let (mut owner, seen, threads) = scripted_remote_owner(vec![
+            cold_timeout_response(),
+            cold_timeout_response(),
+            Response::Transcript(transcript),
+        ]);
+        start_scripted_stream(&mut owner);
+        assert!(owner.finalize(1, false, 0).unwrap().is_none());
+        let pcm = vec![0.0, 0.25, -0.5, 1.0];
+        assert_eq!(
+            owner
+                .transcribe(&pcm, &RunOptions::default(), 0)
+                .unwrap()
+                .text,
+            "recovered"
+        );
+        finish_scripted_owner(owner, threads);
+        let seen = lock(&seen);
+        assert_eq!(
+            seen.iter()
+                .filter(|(name, _)| *name == "stream finalize")
+                .count(),
+            1
+        );
+        let batches: Vec<_> = seen
+            .iter()
+            .filter(|(name, _)| *name == "transcription")
+            .collect();
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().all(|(_, samples)| samples == &pcm));
+    }
+
+    #[test]
+    fn cold_batch_timeout_retries_once_but_other_stream_errors_do_not_retry() {
+        let (mut owner, seen, threads) =
+            scripted_remote_owner(vec![cold_timeout_response(), cold_timeout_response()]);
+        assert!(owner.transcribe(&[0.5], &RunOptions::default(), 0).is_err());
+        finish_scripted_owner(owner, threads);
+        assert_eq!(
+            lock(&seen)
+                .iter()
+                .filter(|(name, _)| *name == "transcription")
+                .count(),
+            2
+        );
+
+        let (mut owner, seen, threads) =
+            scripted_remote_owner(vec![Response::BackendError("GPU stalled".into())]);
+        start_scripted_stream(&mut owner);
+        assert!(matches!(
+            owner.finalize(1, false, 0),
+            Err(EngineError::Failed(message)) if message.contains("GPU stalled")
+        ));
+        finish_scripted_owner(owner, threads);
+        assert!(!lock(&seen).iter().any(|(name, _)| *name == "transcription"));
+    }
+
+    /// Run with server/tests/slow_wake_fixture.py and HANDY_TEST_SLOW_WAKE_PORT.
+    #[test]
+    #[ignore = "requires the slow-wake fixture and takes more than 90 seconds"]
+    fn remote_stream_survives_slow_wake_after_hot_load() {
+        let port: u16 = std::env::var("HANDY_TEST_SLOW_WAKE_PORT")
+            .expect("set HANDY_TEST_SLOW_WAKE_PORT to the fixture's port")
+            .parse()
+            .unwrap();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(180)))
+            .unwrap();
+        let mut worker = dummy_worker(true, false);
+        worker.info = None;
+        let (request_tx, requests) = mpsc::channel::<Vec<u8>>();
+        let (response_tx, responses) = mpsc::channel();
+        *lock(&worker.control.stdin) = Some(request_tx);
+        worker.responses = responses;
+        let relay = thread::spawn(move || {
+            while let Ok(frame) = requests.recv() {
+                socket.write_all(&frame).unwrap();
+                let (response, _): (Response, _) = read_message(&mut socket).unwrap().unwrap();
+                if response_tx.send(response).is_err() {
+                    break;
+                }
+            }
+        });
+        SCRIPTED_WORKERS.with(|workers| workers.borrow_mut().push_back(worker));
+        let mut owner = Owner {
+            shared: Arc::new(Shared::default()),
+            worker: None,
+            spec: None,
+            stream: None,
+            unloads_done: 0,
+            gpu_backend_error: false,
+        };
+        let info = owner
+            .load(LoadSpec {
+                path: "remote-test-model".into(),
+                backend: Backend::Auto,
+                device: DeviceSelector::Auto,
+            })
+            .unwrap();
+        assert_eq!(info.cold_load_wait_s, Some(300.0));
+        start_scripted_stream(&mut owner);
+        owner.feed(1, &vec![0.25; 3200]);
+        let start = Instant::now();
+        let result = owner.finalize(1, true, 0).unwrap().unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed > Duration::from_secs(90), "waited {elapsed:?}");
+        assert_eq!(result.text.full, "3200 samples");
+        assert_eq!(result.language.as_deref(), Some("en"));
+        finish_scripted_owner(owner, vec![relay]);
+        println!("hot connection cold-finalized successfully after {elapsed:?}");
     }
 
     #[test]
@@ -1894,13 +2268,19 @@ mod unit_tests {
     }
 
     fn dummy_worker(remote: bool, on_gpu: bool) -> Worker {
-        let child = ProcessCommand::new(std::env::current_exe().expect("test executable"))
+        let mut command = ProcessCommand::new(std::env::current_exe().expect("test executable"));
+        command
             .arg("--help")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn short-lived dummy process");
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().expect("spawn short-lived dummy process");
         LIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
         let pid = child.id();
         let (_resp_tx, responses) = mpsc::channel();

@@ -27,22 +27,23 @@ Get-Content "$env:LOCALAPPDATA\handy-remote-server\logs\server.log" -Tail 30 -Wa
 
 ## Typical server log lines
 
-| Line                                                                             | Meaning                                                                                                          |
-| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `listening on 127.0.0.1:47821 (pid …; home …; config …)`                         | Server started                                                                                                   |
-| `engine ready in 14.2s (load …; qwen device=GPU, npu previews=True, punct=True)` | Models loaded; shows the devices actually used                                                                   |
-| `warm-up done in …`                                                              | Warm-up finished; the first dictation will be fast                                                               |
-| `no warm-up clip yet (…); zero-audio warm-up only`                               | Normal until you have dictated once (`warmup_capture`)                                                           |
-| `NPU preview model unavailable: …`                                               | No NPU or driver problem; previews run on the GPU instead                                                        |
-| `punctuation model unavailable: …`                                               | Punctuation falls back to pause length; run `setup.ps1` again to download it                                     |
-| `engine unloaded (idle 2.0 h)` / `engine unloaded (night)`                       | Lifecycle unload; the next dictation reloads (~12 s)                                                             |
-| `offline window over: reloading`                                                 | End of `offline_window`                                                                                          |
-| `lexicon loaded: N hotwords, M replacements`                                     | Lexicon (re)loaded                                                                                               |
-| `lexicon reload failed …`                                                        | Broken `lexicon.json` edit; the previous version is still active                                                 |
-| `client connected …` / `client closed …` / `client gone …`                       | A dictation session through the SSH relay                                                                        |
-| `qwen failed (…); rebuilding infer requests and retrying`                        | GPU inference error; the server recovers on its own                                                              |
-| `engine failed`                                                                  | Models could not load; the server exits and the supervisor restarts it. See the traceback in `server.stderr.log` |
-| `bound to …: the protocol has no authentication; prefer 127.0.0.1 + ssh -W`      | `bind` is not loopback. Change it back unless you know why                                                       |
+| Line                                                                             | Meaning                                                                                                           |
+| -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `listening on 127.0.0.1:47821 (pid …; home …; config …)`                         | Server started                                                                                                    |
+| `qwen model loaded in …` / `NPU preview model ready in …`                        | Final model and optional draft-model phases are measured separately                                               |
+| `engine ready in 14.2s (load …; qwen device=GPU, npu previews=True, punct=True)` | Final recognition is ready; `npu previews=False` can mean the optional preview is still loading in the background |
+| `warm-up done in …`                                                              | Warm-up finished; the first dictation will be fast                                                                |
+| `no warm-up clip yet (…); zero-audio warm-up only`                               | Normal until you have dictated once (`warmup_capture`)                                                            |
+| `NPU preview model unavailable: …`                                               | No NPU or driver problem; previews run on the GPU instead                                                         |
+| `punctuation model unavailable: …`                                               | Punctuation falls back to pause length; run `setup.ps1` again to download it                                      |
+| `engine unloaded (idle 2.0 h)` / `engine unloaded (night)`                       | Lifecycle unload; the next dictation reloads (normally tens of seconds, with a bounded 300 s wait)                |
+| `offline window over: reloading`                                                 | End of `offline_window`                                                                                           |
+| `lexicon loaded: N hotwords, M replacements`                                     | Lexicon (re)loaded                                                                                                |
+| `lexicon reload failed …`                                                        | Broken `lexicon.json` edit; the previous version is still active                                                  |
+| `client connected …` / `client closed …` / `client gone …`                       | A dictation session through the SSH relay                                                                         |
+| `qwen failed (…); rebuilding infer requests and retrying`                        | GPU inference error; the server recovers on its own                                                               |
+| `engine failed`                                                                  | Models could not load; the server exits and the supervisor restarts it. See the traceback in `server.stderr.log`  |
+| `bound to …: the protocol has no authentication; prefer 127.0.0.1 + ssh -W`      | `bind` is not loopback. Change it back unless you know why                                                        |
 
 `supervisor.log` shows `server started pid=…` and `server exited code=… after …s`. Repeated quick
 exits mean the server cannot start; look at `server.stderr.log`.
@@ -84,29 +85,33 @@ A copy failure is shown inline and can be retried. Preview text is provisional, 
 a verified final transcript.
 
 Remote streaming failures are reported instead of automatically submitting the same
-audio to the same server again. The error overlay retains its transcript until you
-dismiss it or start another dictation. The saved audio remains in History for retry.
+audio to the same server again. The one compatibility exception is a server's explicit
+"models did not load in time" response: Handy attempts the already-saved whole recording
+in batch, because the first load remains in progress. If that batch request receives
+the same error, it is retried once. Other error overlays retain their transcript until
+you dismiss them or start another dictation, and the saved audio remains in History for retry.
 
 The server bounds each GPU/NPU inference call (at least 45 seconds, or three times the
-audio duration). A stalled native call logs its thread stacks and exits with code `4`;
-the installed server supervisor restarts the process. A server run directly in a
-console must be restarted manually. This releases stuck native inference state rather
-than leaving subsequent requests waiting behind it. The client also bounds remote
-calls separately from slower local CPU inference. Check both server and supervisor logs;
-repeated stalls require investigating the device/driver, not increasing client timeouts.
+audio duration). Model loading has a separate 360-second process watchdog, while the
+client combines the advertised cold-load wait with the audio-sized finalization/run
+budget. A stalled native call logs its thread stacks and exits with code `4`; a stalled
+model load exits with code `3`. The installed server supervisor restarts the process.
+A server run directly in a console must be restarted manually. This releases stuck
+native state rather than leaving subsequent requests waiting behind it. Check both
+server and supervisor logs; repeated stalls require investigating the device/driver.
 CPU server inference keeps a larger budget (at least five minutes or 20 times the audio
 duration) so an intentionally selected slow CPU is not mistaken for a stuck accelerator.
 
-| Symptom                                                        | Check                                                                                                                            |
-| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| First word missing                                             | Wait for the ready cue (mic glyph with expanding ring) before speaking                                                           |
-| "Waking the server's models…" in the overlay, text after ~12 s | Expected after an idle unload; nothing you said is lost. Raise `idle_unload_hours` or set it to `0`                              |
-| Text arrives slowly (several seconds)                          | `doctor.py` shows the device; `final_device = "CPU"` is 2–4× slower. Check GPU drivers                                           |
-| No live preview                                                | `preview_interval_s` is `0` or `preview_max_s` is exceeded; see [CONFIGURATION.md](CONFIGURATION.md#streaming-parameters-stream) |
-| A name is always wrong                                         | Add it to `hotwords` or report it with the [feedback tool](FEEDBACK.md)                                                          |
-| Overlay not at the caret                                       | Some apps expose no caret; in Remote Desktop see [RDP.md](RDP.md)                                                                |
-| Server stops after the PC sleeps                               | The task's watchdog restarts it within 5 minutes; `restart_server.ps1` restarts it now                                           |
-| Remote recognition is on but Handy uses local models           | Client log line `remote recognition is on, but no ssh was found`                                                                 |
+| Symptom                                              | Check                                                                                                                            |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| First word missing                                   | Wait for the ready cue (mic glyph with expanding ring) before speaking                                                           |
+| "Waking the server's models…" after an idle unload   | Expected; nothing you said is lost. The final model becomes ready before the optional NPU preview when NPU loading is slow       |
+| Text arrives slowly (several seconds)                | `doctor.py` shows the device; `final_device = "CPU"` is 2–4× slower. Check GPU drivers                                           |
+| No live preview                                      | `preview_interval_s` is `0` or `preview_max_s` is exceeded; see [CONFIGURATION.md](CONFIGURATION.md#streaming-parameters-stream) |
+| A name is always wrong                               | Add it to `hotwords` or report it with the [feedback tool](FEEDBACK.md)                                                          |
+| Overlay not at the caret                             | Some apps expose no caret; in Remote Desktop see [RDP.md](RDP.md)                                                                |
+| Server stops after the PC sleeps                     | The task's watchdog restarts it within 5 minutes; `restart_server.ps1` restarts it now                                           |
+| Remote recognition is on but Handy uses local models | Client log line `remote recognition is on, but no ssh was found`                                                                 |
 
 ## Run the server in a console
 

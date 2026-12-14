@@ -57,8 +57,8 @@ $($changes -join "`n")
 ### Install
 - **Windows client:** run ``$setupName``. It is not code-signed: if SmartScreen says "Windows
   protected your PC", choose **More info -> Run anyway**. Installed copies update themselves from
-  the stable release feed only; this trial build is opt-in. Every update is verified against the
-  minisign key in the app. Stable promotion requires trial feedback and explicit approval.
+  the stable release feed only; prereleases are opt-in. Every update is verified against the
+  minisign key in the app.
 - **Recognition server:** ``handy-remote-server-$Version.zip``; see
   [server setup](https://github.com/$Repo/blob/$tag/docs/remote/SERVER-SETUP.md).
 - Check downloads against ``SHA256SUMS.txt``.

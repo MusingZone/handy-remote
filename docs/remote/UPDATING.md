@@ -148,6 +148,11 @@ A trial release: **Actions → remote release → Run workflow**, version `X.Y.Z
 Installed copies only follow the latest full release. Verify downloaded checksums, the installer
 signature and tamper rejection, then install the trial explicitly.
 
+For independent inspection before publishing a stable release, run the workflow with the reviewed
+commit SHA, `prerelease=false` and `build_only=true`. It runs the same checks, build and signing, but
+uploads an artifact without creating a tag or release. Download and verify that artifact, then
+publish those exact assets against the same commit only after acceptance.
+
 Custom feature work and releases made by hand still require trial verification and explicit approval
 outside `upstream-sync.yml` before becoming a full release. Upstream-only syncs follow the approved
 automated path: merge -> deterministic/AI conflict resolution when needed -> full CI -> automatic

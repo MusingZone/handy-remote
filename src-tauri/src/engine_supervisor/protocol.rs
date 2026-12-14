@@ -165,6 +165,10 @@ pub struct LoadedInfo {
     /// run (whisper today); other models' long audio is chunked by Handy.
     pub supports_long_form: bool,
     pub supports_vocabulary: bool,
+    /// Remote-server budget for a cold model load. Missing on local workers
+    /// and older servers, where the normal deadline still applies.
+    #[serde(default)]
+    pub cold_load_wait_s: Option<f64>,
 }
 
 /// Encode one frame. Refuses a section the reader would refuse, so an
