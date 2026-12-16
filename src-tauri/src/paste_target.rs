@@ -104,7 +104,11 @@ fn active_target_valid(
     expected_session: u64,
     has_element_identity: bool,
 ) -> bool {
-    active_session == Some(expected_session) && has_element_identity
+    recording_session_matches(active_session, expected_session) && has_element_identity
+}
+
+fn recording_session_matches(active_session: Option<u64>, expected_session: u64) -> bool {
+    active_session == Some(expected_session)
 }
 
 fn restore_reuses_unambiguous_element(same_window: bool, current_match: TargetMatch) -> bool {
@@ -757,23 +761,38 @@ mod platform {
     pub(crate) fn begin_session(_app: &AppHandle, session: u64) {
         let focus_generation = FOCUS_GENERATION.load(Ordering::Acquire);
         let window = unsafe { capture_window_now() };
-        let clipboard_at_start = crate::clipboard::capture_guard_token(_app);
+        let target = window
+            .as_ref()
+            .map(|window| Arc::new(Target::new(window.clone(), focus_generation)));
         let mut state = lock_state();
         let had_pending = state.pending.take().is_some();
-        state.active = window.map(|window| ActiveTarget {
+        state.active = target.as_ref().map(|target| ActiveTarget {
             session,
-            target: Arc::new(Target::new(window, focus_generation)),
-            clipboard_at_start,
+            target: Arc::clone(target),
+            // Publish the new session before any clipboard snapshot can block.
+            // An older result must see the replacement and fail closed.
+            clipboard_at_start: None,
         });
-        let target = state
-            .active
-            .as_ref()
-            .filter(|active| active.session == session)
-            .map(|active| Arc::clone(&active.target));
         if had_pending {
             crate::overlay::hide_recording_overlay(_app);
         }
         drop(state);
+
+        if let Some(token) = target
+            .as_ref()
+            .and_then(|_| crate::clipboard::capture_guard_token(_app))
+        {
+            let mut state = lock_state();
+            if let Some(active) = state.active.as_mut().filter(|active| {
+                active.session == session
+                    && target
+                        .as_ref()
+                        .is_some_and(|target| Arc::ptr_eq(&active.target, target))
+            }) {
+                active.clipboard_at_start = Some(token);
+            }
+        }
+
         if let Some(target) = target {
             enrich_target_element(target, session, focus_generation);
         }
@@ -802,6 +821,13 @@ mod platform {
             move || current_session_matches(session),
             move |text| prepare_confirmation(session, text),
         )
+        .with_session_gate(move |operation| {
+            let state = lock_state();
+            operation(recording_session_matches(
+                state.active.as_ref().map(|active| active.session),
+                session,
+            ));
+        })
     }
 
     pub(crate) fn guard_for_deferred(
@@ -826,28 +852,54 @@ mod platform {
             .map(|active| Arc::clone(&active.target))
     }
 
-    fn active_clipboard_at_start(session: u64) -> Option<crate::clipboard::ClipboardGuardToken> {
-        lock_state()
-            .active
-            .as_ref()
-            .filter(|active| active.session == session)?
-            .clipboard_at_start
-            .clone()
-    }
-
     fn retain_session_transcript(
         app: &AppHandle,
         session: u64,
         text: &str,
     ) -> Result<bool, String> {
-        let Some(expected) = active_clipboard_at_start(session) else {
+        let paste = crate::clipboard::lock_paste();
+        let state = lock_state();
+        let Some(active) = state.active.as_ref() else {
             log::info!(
                 "Not rewriting the clipboard for session {session}; the session was replaced"
             );
             return Ok(false);
         };
-        crate::clipboard::keep_on_clipboard_marked_if_unchanged(app, text, &expected)
+        if !recording_session_matches(Some(active.session), session) {
+            log::info!(
+                "Not rewriting the clipboard for session {session}; the session was replaced"
+            );
+            return Ok(false);
+        }
+        let Some(expected) = active.clipboard_at_start.as_ref() else {
+            log::info!(
+                "Not rewriting the clipboard for session {session}; no original clipboard token is available"
+            );
+            return Ok(false);
+        };
+        crate::clipboard::keep_on_clipboard_marked_if_unchanged_locked(app, text, expected, &paste)
             .map(|token| token.is_some())
+    }
+
+    fn publish_session_transcript(
+        app: &AppHandle,
+        session: u64,
+        target: &Arc<Target>,
+        text: &str,
+    ) -> Result<Option<crate::clipboard::ClipboardGuardToken>, String> {
+        let paste = crate::clipboard::lock_paste();
+        let state = lock_state();
+        let Some(active) = state
+            .active
+            .as_ref()
+            .filter(|active| active.session == session && Arc::ptr_eq(&active.target, target))
+        else {
+            return Ok(None);
+        };
+        let Some(expected) = active.clipboard_at_start.as_ref() else {
+            return Ok(None);
+        };
+        crate::clipboard::keep_on_clipboard_marked_if_unchanged_locked(app, text, expected, &paste)
     }
 
     pub(crate) fn retain_transcript(
@@ -887,9 +939,7 @@ mod platform {
             show_clipboard_notice(app, session);
             return Ok(());
         }
-        let clipboard_token = active_clipboard_at_start(session).map_or(Ok(None), |expected| {
-            crate::clipboard::keep_on_clipboard_marked_if_unchanged(app, &clipboard_text, &expected)
-        })?;
+        let clipboard_token = publish_session_transcript(app, session, &target, &clipboard_text)?;
         let restore_safe = restoration_is_provable(&target);
 
         let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
@@ -1039,8 +1089,24 @@ mod platform {
             );
             return;
         };
-        match crate::clipboard::keep_on_clipboard_if_unchanged(app, &pending.clipboard_text, token)
-        {
+        let paste = crate::clipboard::lock_paste();
+        let state = lock_state();
+        let active_matches = state.active.as_ref().is_some_and(|active| {
+            active.session == pending.session && Arc::ptr_eq(&active.target, &pending.target)
+        });
+        if !active_matches {
+            log::info!(
+                "Deferred paste did not rewrite the clipboard after session {} was replaced",
+                pending.session
+            );
+            return;
+        }
+        match crate::clipboard::keep_on_clipboard_if_unchanged_locked(
+            app,
+            &pending.clipboard_text,
+            token,
+            &paste,
+        ) {
             Ok(true) => log::info!(
                 "Deferred paste remained on clipboard for session {}",
                 pending.session
@@ -1178,26 +1244,69 @@ pub(crate) use platform::{
 };
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn begin_session(_app: &AppHandle, _session: u64) {}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn current_session_matches(_session: u64) -> bool {
-    true
+struct ClipboardSession {
+    session: u64,
+    clipboard_at_start: Option<crate::clipboard::ClipboardGuardToken>,
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn guard_for_session(_session: u64) -> crate::clipboard::PasteGuard {
-    crate::clipboard::PasteGuard::new(|| true, |_| None)
+static CLIPBOARD_SESSION: std::sync::Mutex<Option<ClipboardSession>> = std::sync::Mutex::new(None);
+
+#[cfg(not(target_os = "windows"))]
+fn lock_clipboard_session() -> std::sync::MutexGuard<'static, Option<ClipboardSession>> {
+    CLIPBOARD_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn begin_session(app: &AppHandle, session: u64) {
+    *lock_clipboard_session() = Some(ClipboardSession {
+        session,
+        clipboard_at_start: None,
+    });
+    if let Some(token) = crate::clipboard::capture_guard_token(app) {
+        let mut state = lock_clipboard_session();
+        if let Some(active) = state
+            .as_mut()
+            .filter(|active| recording_session_matches(Some(active.session), session))
+        {
+            active.clipboard_at_start = Some(token);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn current_session_matches(session: u64) -> bool {
+    recording_session_matches(
+        lock_clipboard_session()
+            .as_ref()
+            .map(|active| active.session),
+        session,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn guard_for_session(session: u64) -> crate::clipboard::PasteGuard {
+    crate::clipboard::PasteGuard::new(move || current_session_matches(session), |_| None)
+        .with_session_gate(move |operation| {
+            let state = lock_clipboard_session();
+            operation(recording_session_matches(
+                state.as_ref().map(|active| active.session),
+                session,
+            ));
+        })
 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn defer(
     app: &AppHandle,
-    _session: u64,
+    session: u64,
     clipboard_text: String,
     _remaining: String,
 ) -> Result<(), String> {
-    crate::clipboard::keep_on_clipboard(app, &clipboard_text)
+    retain_transcript(app, session, &clipboard_text)?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1209,13 +1318,18 @@ pub(crate) fn insert_pending(_app: &AppHandle) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn retain_transcript(
-    app: &AppHandle,
-    _session: u64,
-    text: &str,
-) -> Result<bool, String> {
-    crate::clipboard::keep_on_clipboard(app, text)?;
-    Ok(true)
+pub(crate) fn retain_transcript(app: &AppHandle, session: u64, text: &str) -> Result<bool, String> {
+    let paste = crate::clipboard::lock_paste();
+    let state = lock_clipboard_session();
+    let Some(expected) = state.as_ref().and_then(|active| {
+        recording_session_matches(Some(active.session), session)
+            .then(|| active.clipboard_at_start.as_ref())
+            .flatten()
+    }) else {
+        return Ok(false);
+    };
+    crate::clipboard::keep_on_clipboard_marked_if_unchanged_locked(app, text, expected, &paste)
+        .map(|token| token.is_some())
 }
 
 #[cfg(test)]
@@ -1308,6 +1422,8 @@ mod tests {
         assert!(!active_target_valid(Some(8), 7, true));
         assert!(!active_target_valid(Some(7), 7, false));
         assert!(active_target_valid(Some(7), 7, true));
+        assert!(!recording_session_matches(Some(8), 7));
+        assert!(recording_session_matches(Some(7), 7));
     }
 
     #[test]

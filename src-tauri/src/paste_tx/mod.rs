@@ -149,6 +149,7 @@ pub(crate) enum ClipboardSettlement {
 }
 
 pub(crate) fn clipboard_settlement(
+    session_current: bool,
     ownership_lost: bool,
     injection_failed: bool,
     guard_failed: bool,
@@ -156,6 +157,8 @@ pub(crate) fn clipboard_settlement(
 ) -> ClipboardSettlement {
     if ownership_lost {
         ClipboardSettlement::LeaveExternalChange
+    } else if !session_current {
+        ClipboardSettlement::RestoreSnapshot
     } else if injection_failed || guard_failed || !target_confirmed {
         ClipboardSettlement::KeepTranscript
     } else {
@@ -165,6 +168,17 @@ pub(crate) fn clipboard_settlement(
 
 pub(crate) fn target_delivery_confirmed(receipt: bool, target_check: Option<bool>) -> bool {
     receipt && target_check == Some(true)
+}
+
+pub(crate) fn transaction_active() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::transaction_active()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
 }
 
 /// Pure decision: given the current transaction state, keep waiting for the
@@ -350,12 +364,12 @@ mod tests {
     #[test]
     fn only_target_confirmed_delivery_restores_the_snapshot() {
         assert_eq!(
-            clipboard_settlement(false, false, false, true),
+            clipboard_settlement(true, false, false, false, true),
             ClipboardSettlement::RestoreSnapshot
         );
         for (injection_failed, guard_failed) in [(false, false), (true, false), (false, true)] {
             assert_eq!(
-                clipboard_settlement(false, injection_failed, guard_failed, false),
+                clipboard_settlement(true, false, injection_failed, guard_failed, false),
                 ClipboardSettlement::KeepTranscript
             );
         }
@@ -364,7 +378,19 @@ mod tests {
     #[test]
     fn external_clipboard_copy_always_wins() {
         assert_eq!(
-            clipboard_settlement(true, false, false, true),
+            clipboard_settlement(true, true, false, false, true),
+            ClipboardSettlement::LeaveExternalChange
+        );
+    }
+
+    #[test]
+    fn replaced_session_cannot_publish_old_transcript() {
+        assert_eq!(
+            clipboard_settlement(false, false, false, false, false),
+            ClipboardSettlement::RestoreSnapshot
+        );
+        assert_eq!(
+            clipboard_settlement(false, true, false, false, true),
             ClipboardSettlement::LeaveExternalChange
         );
     }
@@ -372,7 +398,7 @@ mod tests {
     #[test]
     fn an_unrelated_receipt_without_target_confirmation_keeps_text() {
         assert_eq!(
-            clipboard_settlement(false, false, false, false),
+            clipboard_settlement(true, false, false, false, false),
             ClipboardSettlement::KeepTranscript
         );
     }

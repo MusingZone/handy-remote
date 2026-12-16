@@ -92,6 +92,13 @@ pub(super) struct WinTxShared {
 /// transaction settles it before snapshotting (see `flush_pending`).
 static PENDING: Mutex<Option<Arc<WinTxShared>>> = Mutex::new(None);
 
+pub(super) fn transaction_active() -> bool {
+    PENDING
+        .lock()
+        .map(|pending| pending.is_some())
+        .unwrap_or(true)
+}
+
 fn complete(shared: &WinTxShared, attempt: ReliablePasteAttempt) {
     if let Ok(mut sender) = shared.completion.lock() {
         if let Some(sender) = sender.take() {
@@ -111,6 +118,34 @@ unsafe fn shared_ptr(hwnd: HWND) -> *const WinTxShared {
 fn clipboard_owner(shared: &WinTxShared) -> Option<HWND> {
     let raw = shared.owner.load(Ordering::Acquire);
     (raw != 0).then_some(HWND(raw as *mut std::ffi::c_void))
+}
+
+fn clipboard_transaction_matches(
+    expected_sequence: u32,
+    current_sequence: u32,
+    expected_owner: HWND,
+    current_owner: HWND,
+) -> bool {
+    expected_sequence == current_sequence && expected_owner == current_owner
+}
+
+unsafe fn clipboard_still_belongs_to_transaction(shared: &WinTxShared) -> bool {
+    let Some(owner) = clipboard_owner(shared) else {
+        return false;
+    };
+    if OpenClipboard(Some(owner)).is_err() {
+        return false;
+    }
+    let matches = GetClipboardOwner().is_ok_and(|current_owner| {
+        clipboard_transaction_matches(
+            *shared.sequence.lock().unwrap(),
+            GetClipboardSequenceNumber(),
+            owner,
+            current_owner,
+        )
+    });
+    let _ = CloseClipboard();
+    matches
 }
 
 /// Sends the auto-submit Enter. Uses `try_lock` because the paste caller may
@@ -274,15 +309,35 @@ fn flush_pending() {
             send_auto_submit(&previous);
         }
     }
-    let action = if previous.preserve_transcript {
-        ClipboardSettlement::KeepTranscript
-    } else {
-        clipboard_settlement(ownership_lost, false, guard_failed, target_confirmed)
-    };
-    let settled = action != ClipboardSettlement::LeaveExternalChange
-        && unsafe {
-            settle_clipboard_if_unchanged(&previous, action == ClipboardSettlement::KeepTranscript)
+    let mut session_current = true;
+    let mut action = ClipboardSettlement::LeaveExternalChange;
+    let mut settled = false;
+    let mut settle = |current: bool| {
+        session_current = current;
+        action = if previous.preserve_transcript && current {
+            ClipboardSettlement::KeepTranscript
+        } else {
+            clipboard_settlement(
+                current,
+                ownership_lost,
+                false,
+                guard_failed,
+                target_confirmed,
+            )
         };
+        settled = action != ClipboardSettlement::LeaveExternalChange
+            && unsafe {
+                settle_clipboard_if_unchanged(
+                    &previous,
+                    action == ClipboardSettlement::KeepTranscript,
+                )
+            };
+    };
+    if let Some(guard) = previous.guard.as_ref() {
+        guard.with_session_status(&mut settle);
+    } else {
+        settle(true);
+    }
     if action == ClipboardSettlement::KeepTranscript && !guard_failed && !target_confirmed {
         crate::notices::raise_without_overlay(
             &previous.app_handle,
@@ -297,7 +352,7 @@ fn flush_pending() {
         reliable_attempt(
             ownership_lost || !settled,
             false,
-            guard_failed,
+            guard_failed || !session_current,
             target_confirmed,
         ),
     );
@@ -561,34 +616,49 @@ fn on_timer(_hwnd: HWND, shared: &WinTxShared) {
         }
     }
 
-    if !ownership_lost {
-        let action = if shared.preserve_transcript {
+    let mut session_current = true;
+    let mut action = ClipboardSettlement::LeaveExternalChange;
+    let mut settle = |current: bool| {
+        session_current = current;
+        action = if shared.preserve_transcript && current {
             ClipboardSettlement::KeepTranscript
         } else {
             clipboard_settlement(
+                current,
                 ownership_lost,
                 injection_failed,
                 guard_failed,
                 target_confirmed,
             )
         };
-        let _settled = action != ClipboardSettlement::LeaveExternalChange
-            && unsafe {
-                settle_clipboard_if_unchanged(shared, action == ClipboardSettlement::KeepTranscript)
-            };
-        if action == ClipboardSettlement::KeepTranscript
-            && !guard_failed
-            && (!target_confirmed || injection_failed)
-        {
-            crate::notices::raise_without_overlay(
-                &shared.app_handle,
-                crate::notices::Notice::new(
-                    crate::notices::NoticeCode::PasteFailed,
-                    crate::notices::NoticeSource::Dictation,
-                ),
-            );
+        if !ownership_lost {
+            let _settled = action != ClipboardSettlement::LeaveExternalChange
+                && unsafe {
+                    settle_clipboard_if_unchanged(
+                        shared,
+                        action == ClipboardSettlement::KeepTranscript,
+                    )
+                };
         }
+    };
+    if let Some(guard) = shared.guard.as_ref() {
+        guard.with_session_status(&mut settle);
     } else {
+        settle(true);
+    }
+    if action == ClipboardSettlement::KeepTranscript
+        && !guard_failed
+        && (!target_confirmed || injection_failed)
+    {
+        crate::notices::raise_without_overlay(
+            &shared.app_handle,
+            crate::notices::Notice::new(
+                crate::notices::NoticeCode::PasteFailed,
+                crate::notices::NoticeSource::Dictation,
+            ),
+        );
+    }
+    if ownership_lost {
         info!("[reliable-paste] clipboard changed externally; leaving it untouched");
     }
 
@@ -597,7 +667,7 @@ fn on_timer(_hwnd: HWND, shared: &WinTxShared) {
         reliable_attempt(
             ownership_lost,
             injection_failed,
-            guard_failed,
+            guard_failed || !session_current,
             target_confirmed,
         ),
     );
@@ -767,9 +837,9 @@ pub(super) fn run(
         warn!("[reliable-paste] paste target moved before chord; keeping transcript");
         return Ok(ReliablePasteStart::Complete(ReliablePasteAttempt::Diverted));
     }
-    if unsafe { GetClipboardSequenceNumber() } != *shared.sequence.lock().unwrap() {
+    if !unsafe { clipboard_still_belongs_to_transaction(&shared) } {
         shared.state.lock().unwrap().ownership_lost = true;
-        warn!("[reliable-paste] clipboard changed before chord; leaving the user's copy untouched");
+        warn!("[reliable-paste] clipboard changed or was lost before chord; leaving the user's copy untouched");
         return Ok(ReliablePasteStart::Complete(
             ReliablePasteAttempt::Unconfirmed,
         ));
@@ -786,4 +856,19 @@ pub(super) fn run(
         }
     }
     Ok(ReliablePasteStart::Waiting(completion_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clipboard_transaction_matches;
+    use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn clipboard_transaction_requires_both_sequence_and_owner() {
+        let expected = HWND(10usize as *mut std::ffi::c_void);
+        let other = HWND(20usize as *mut std::ffi::c_void);
+        assert!(clipboard_transaction_matches(41, 41, expected, expected));
+        assert!(!clipboard_transaction_matches(41, 42, expected, expected));
+        assert!(!clipboard_transaction_matches(41, 41, expected, other));
+    }
 }

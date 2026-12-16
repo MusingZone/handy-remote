@@ -25,8 +25,8 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use super::{
-    evaluate, send_chord, ReliablePasteAttempt, ReliablePasteOptions, ReliablePasteStart, TxState,
-    WaitDecision,
+    clipboard_settlement, evaluate, send_chord, ClipboardSettlement, ReliablePasteAttempt,
+    ReliablePasteOptions, ReliablePasteStart, TxState, WaitDecision,
 };
 use crate::clipboard::send_return_key;
 use crate::input::EnigoState;
@@ -118,6 +118,13 @@ struct MacPending {
 /// settles it before snapshotting (see `flush_pending`).
 static PENDING: Mutex<Option<Arc<Mutex<MacPending>>>> = Mutex::new(None);
 
+pub(super) fn transaction_active() -> bool {
+    PENDING
+        .lock()
+        .map(|pending| pending.is_some())
+        .unwrap_or(true)
+}
+
 /// Settles a transaction exactly once: sends the owed auto-submit Enter and
 /// restores the previous clipboard, guarded so we never clobber a newer copy.
 /// Must run on the main thread. Uses the already-locked enigo when called
@@ -158,26 +165,38 @@ fn settle(
         }
     }
 
-    let still_ours =
-        !ownership_lost && NSPasteboard::generalPasteboard().changeCount() == p.change_count;
-    if !still_ours {
-        info!("[reliable-paste] clipboard changed externally; leaving it untouched");
-    } else if p.preserve_transcript || !receipt_seen {
-        // The user asked for the transcript to stay on the clipboard: replace
-        // the concealed promise with plain text so clipboard managers record
-        // it and it survives this app exiting.
-        let _ = app_handle.clipboard().write_text(&p.transcript);
-        info!("[reliable-paste] left transcript on clipboard as plain text");
-    } else {
-        let clipboard = app_handle.clipboard();
-        if let Some(text) = &p.saved_text {
-            let _ = clipboard.write_text(text);
-        } else if let Some(image) = &p.saved_image {
-            let _ = clipboard.write_image(image);
+    let mut settle = |session_current: bool| {
+        let still_ours =
+            !ownership_lost && NSPasteboard::generalPasteboard().changeCount() == p.change_count;
+        let settlement = if p.preserve_transcript && session_current {
+            ClipboardSettlement::KeepTranscript
         } else {
-            let _ = clipboard.clear();
+            clipboard_settlement(session_current, ownership_lost, false, false, receipt_seen)
+        };
+        if !still_ours {
+            info!("[reliable-paste] clipboard changed externally; leaving it untouched");
+        } else if settlement == ClipboardSettlement::KeepTranscript {
+            // The user asked for the transcript to stay on the clipboard: replace
+            // the concealed promise with plain text so clipboard managers record
+            // it and it survives this app exiting.
+            let _ = app_handle.clipboard().write_text(&p.transcript);
+            info!("[reliable-paste] left transcript on clipboard as plain text");
+        } else {
+            let clipboard = app_handle.clipboard();
+            if let Some(text) = &p.saved_text {
+                let _ = clipboard.write_text(text);
+            } else if let Some(image) = &p.saved_image {
+                let _ = clipboard.write_image(image);
+            } else {
+                let _ = clipboard.clear();
+            }
+            info!("[reliable-paste] restored previous clipboard");
         }
-        info!("[reliable-paste] restored previous clipboard");
+    };
+    if let Some(guard) = p.guard.as_ref() {
+        guard.with_session_status(&mut settle);
+    } else {
+        settle(true);
     }
 
     // Release the owner; any outstanding promise dies with the pasteboard

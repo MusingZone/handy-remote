@@ -16,24 +16,35 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use crate::utils::{is_gnome_wayland, is_kde_wayland, is_wayland};
 
 /// Serializes pastes: overlapping ones would restore each other's transcript as
-/// the user's clipboard. Only taken by `paste`, which never runs on the main thread.
+/// the user's clipboard.
 static PASTE_LOCK: Mutex<()> = Mutex::new(());
-fn lock_paste() -> std::sync::MutexGuard<'static, ()> {
-    PASTE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) struct PasteLockGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
-fn try_lock_paste() -> Option<std::sync::MutexGuard<'static, ()>> {
-    PASTE_LOCK.try_lock().ok()
+pub(crate) fn lock_paste() -> PasteLockGuard {
+    PasteLockGuard {
+        _guard: PASTE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    }
+}
+
+fn try_lock_paste() -> Option<PasteLockGuard> {
+    PASTE_LOCK
+        .try_lock()
+        .ok()
+        .map(|guard| PasteLockGuard { _guard: guard })
 }
 
 pub(crate) type PasteConfirmation = Arc<dyn Fn() -> bool + Send + Sync>;
 type PreparePasteConfirmation = Arc<dyn Fn(&str) -> Option<PasteConfirmation> + Send + Sync>;
+type SessionGate = Arc<dyn Fn(&mut dyn FnMut(bool)) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct PasteGuard {
     matches: Arc<dyn Fn() -> bool + Send + Sync>,
+    session_gate: SessionGate,
     prepare_confirmation: PreparePasteConfirmation,
     #[cfg(target_os = "windows")]
     expected_clipboard_sequence: Option<u32>,
@@ -46,6 +57,7 @@ impl PasteGuard {
     ) -> Self {
         Self {
             matches: Arc::new(matches),
+            session_gate: Arc::new(|operation| operation(true)),
             prepare_confirmation: Arc::new(prepare_confirmation),
             #[cfg(target_os = "windows")]
             expected_clipboard_sequence: None,
@@ -54,6 +66,18 @@ impl PasteGuard {
 
     pub(crate) fn matches(&self) -> bool {
         (self.matches)()
+    }
+
+    pub(crate) fn with_session_status(&self, mut operation: impl FnMut(bool)) {
+        (self.session_gate)(&mut operation);
+    }
+
+    pub(crate) fn with_session_gate(
+        mut self,
+        gate: impl Fn(&mut dyn FnMut(bool)) + Send + Sync + 'static,
+    ) -> Self {
+        self.session_gate = Arc::new(gate);
+        self
     }
 
     pub(crate) fn prepare_confirmation(&self, text: &str) -> Option<PasteConfirmation> {
@@ -117,12 +141,6 @@ fn write_text_to_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), Str
         .clipboard()
         .write_text(text)
         .map_err(|e| format!("Failed to write to clipboard: {}", e))
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn keep_on_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), String> {
-    let _paste = lock_paste();
-    write_text_to_clipboard(app_handle, text)
 }
 
 #[derive(Clone)]
@@ -238,6 +256,9 @@ pub(crate) fn capture_guard_token(app_handle: &AppHandle) -> Option<ClipboardGua
     // Never snapshot its temporary clipboard generation. Failing to retain is
     // safer than delaying recording or naming the wrong ownership generation.
     let _paste = try_lock_paste()?;
+    if crate::paste_tx::transaction_active() {
+        return None;
+    }
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -255,12 +276,12 @@ pub(crate) fn capture_guard_token(app_handle: &AppHandle) -> Option<ClipboardGua
 }
 
 /// Publishes text only if the clipboard is still at `expected`.
-pub(crate) fn keep_on_clipboard_marked_if_unchanged(
+pub(crate) fn keep_on_clipboard_marked_if_unchanged_locked(
     app_handle: &AppHandle,
     text: &str,
     expected: &ClipboardGuardToken,
+    _paste: &PasteLockGuard,
 ) -> Result<Option<ClipboardGuardToken>, String> {
-    let _paste = lock_paste();
     #[cfg(target_os = "windows")]
     {
         let owner = clipboard_owner(app_handle)?;
@@ -365,12 +386,12 @@ unsafe fn read_unicode_clipboard(
 
 /// Rewrites `text` only while the marked clipboard still has the value Handy
 /// published. A user copy made after publication wins and is never clobbered.
-pub(crate) fn keep_on_clipboard_if_unchanged(
+pub(crate) fn keep_on_clipboard_if_unchanged_locked(
     app_handle: &AppHandle,
     text: &str,
     token: &ClipboardGuardToken,
+    _paste: &PasteLockGuard,
 ) -> Result<bool, String> {
-    let _paste = lock_paste();
     #[cfg(target_os = "windows")]
     {
         let owner = clipboard_owner(app_handle)?;
@@ -1828,6 +1849,53 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
     fn a_new_clipboard_copy_blocks_conditional_rewrite() {
         assert!(clipboard_sequence_unchanged(41, 41));
         assert!(!clipboard_sequence_unchanged(41, 42));
+    }
+
+    #[test]
+    fn session_gate_holds_replacement_until_clipboard_operation_finishes() {
+        let active_session = Arc::new(Mutex::new(7));
+        let guard_session = Arc::clone(&active_session);
+        let guard = PasteGuard::new(|| true, |_| None).with_session_gate(move |operation| {
+            let active = guard_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            operation(*active == 7);
+        });
+
+        let (replacement_started_tx, replacement_started_rx) = mpsc::channel();
+        let (replacement_done_tx, replacement_done_rx) = mpsc::channel();
+        let replacement_session = Arc::clone(&active_session);
+        let replacement = std::thread::spawn(move || {
+            replacement_started_tx.send(()).unwrap();
+            *replacement_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = 8;
+            replacement_done_tx.send(()).unwrap();
+        });
+
+        guard.with_session_status(|session_current| {
+            assert!(session_current);
+            replacement_started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("replacement thread should attempt its state swap");
+            assert!(
+                replacement_done_rx.try_recv().is_err(),
+                "session replacement must remain blocked while clipboard settlement runs"
+            );
+        });
+
+        replacement
+            .join()
+            .expect("session replacement thread should finish");
+        replacement_done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("replacement should finish after the clipboard operation");
+        assert_eq!(
+            *active_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            8
+        );
     }
 
     #[test]
