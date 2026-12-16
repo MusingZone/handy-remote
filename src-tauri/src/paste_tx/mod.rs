@@ -233,7 +233,7 @@ pub(crate) struct ReliablePasteOptions {
     pub(crate) guard: Option<crate::clipboard::PasteGuard>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReliablePasteAttempt {
     Sent,
@@ -242,11 +242,13 @@ pub(crate) enum ReliablePasteAttempt {
     Unconfirmed,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) enum ReliablePasteStart {
     Complete(ReliablePasteAttempt),
     Waiting(std::sync::mpsc::Receiver<ReliablePasteAttempt>),
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn reliable_attempt(
     _ownership_lost: bool,
     injection_failed: bool,

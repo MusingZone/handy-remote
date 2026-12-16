@@ -435,7 +435,7 @@ fn paste_via_clipboard(
     // apps, so put the transcript on both. Only for Shift+Insert: Ctrl+V never
     // reads PRIMARY, and writing it replaces the user's highlighted text.
     #[cfg(target_os = "linux")]
-    let saved_primary = if *paste_method == PasteMethod::ShiftInsert {
+    let mut saved_primary = if *paste_method == PasteMethod::ShiftInsert {
         let saved = crate::primary_selection::read();
         match crate::primary_selection::write(text) {
             Ok(()) => Some(saved),
@@ -452,7 +452,7 @@ fn paste_via_clipboard(
     let written = write_text_to_clipboard(app_handle, text);
     if written.is_err() {
         #[cfg(target_os = "linux")]
-        if let Some(saved) = saved_primary {
+        if let Some(saved) = saved_primary.take() {
             crate::primary_selection::restore(saved);
         }
     }
@@ -462,7 +462,7 @@ fn paste_via_clipboard(
 
     if guard.is_some_and(|guard| !guard.matches()) {
         #[cfg(target_os = "linux")]
-        if let Some(saved) = saved_primary {
+        if let Some(saved) = saved_primary.take() {
             crate::primary_selection::restore(saved);
         }
         return Ok(PasteDelivery::Diverted);
