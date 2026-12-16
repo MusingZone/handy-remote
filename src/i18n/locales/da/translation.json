@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Pålidelig indsættelse (Beta)",
-        "description": "Gendan først din udklipsholder, når målappen faktisk har læst transskriptionen, i stedet for efter en fast forsinkelse. Skal afhjælpe, at gammelt udklipsholderindhold indsættes, når systemet er belastet. Kræver en indsætningsmetode via udklipsholderen; kun macOS og Windows."
+        "description": "Gendan først din udklipsholder, når målappen faktisk har læst transskriptionen, i stedet for efter en fast forsinkelse. Skal afhjælpe, at gammelt udklipsholderindhold indsættes, når systemet er belastet. Kræver en indsætningsmetode via udklipsholderen; kun macOS og Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Ekstra optagelsesbuffer",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Transskriberet uden efterbehandling",
     "filePostProcessFailed": "Efterbehandlingen blev ikke færdig, så transskriptionen blev gemt, som den er.",
     "fileTranscriptionFailedTitle": "Transskription af fil mislykkedes",
-    "transcriptionFailedTitle": "Transskription mislykkedes"
+    "transcriptionFailedTitle": "Transskription mislykkedes",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} fejl",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Afslut optagelse",
     "stopFailed": "Kunne ikke afslutte optagelsen. Klik på mikrofonen for at prøve igen.",
     "refineOn": "Denne diktering bliver finpudset · klik for at springe over",
-    "refineOff": "Denne diktering bliver ikke finpudset · klik for at finpudse"
+    "refineOff": "Denne diktering bliver ikke finpudset · klik for at finpudse",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} blokerer muligvis 1 genvej",

@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "確実な貼り付け(Beta)",
-        "description": "固定の遅延ではなく、対象アプリが実際に文字起こしを読み取った後にのみクリップボードを復元します。システム負荷が高いときに古いクリップボードの内容が貼り付けられる問題を解決するための設定です。クリップボードを使う貼り付け方法が必要です。macOS と Windows のみ。"
+        "description": "固定の遅延ではなく、対象アプリが実際に文字起こしを読み取った後にのみクリップボードを復元します。システム負荷が高いときに古いクリップボードの内容が貼り付けられる問題を解決するための設定です。クリップボードを使う貼り付け方法が必要です。macOS と Windows のみ。 On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "追加録音バッファ",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "後処理なしで文字起こししました",
     "filePostProcessFailed": "後処理が完了しなかったため、文字起こしをそのまま保存しました。",
     "fileTranscriptionFailedTitle": "ファイルの文字起こしに失敗しました",
-    "transcriptionFailedTitle": "文字起こしに失敗しました"
+    "transcriptionFailedTitle": "文字起こしに失敗しました",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "エラー {{n}} 件",
@@ -1184,7 +1186,9 @@
     "stopRecording": "録音を終了",
     "stopFailed": "録音を終了できませんでした。マイクをクリックして再試行してください。",
     "refineOn": "この入力を整形します · クリックでスキップ",
-    "refineOff": "この入力は整形しません · クリックで整形"
+    "refineOff": "この入力は整形しません · クリックで整形",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} が1個のショートカットをブロックしている可能性があります",

@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "הדבקה אמינה (Beta)",
-        "description": "שחזור הלוח רק אחרי שאפליקציית היעד קוראת בפועל את התמלול, במקום אחרי השהיה קבועה. נועד לתקן הדבקה של תוכן לוח ישן כשהמערכת עמוסה. דורש שיטת הדבקה דרך הלוח; ב-macOS וב-Windows בלבד."
+        "description": "שחזור הלוח רק אחרי שאפליקציית היעד קוראת בפועל את התמלול, במקום אחרי השהיה קבועה. נועד לתקן הדבקה של תוכן לוח ישן כשהמערכת עמוסה. דורש שיטת הדבקה דרך הלוח; ב-macOS וב-Windows בלבד. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "באפר הקלטה נוסף",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "תומלל ללא עיבוד משלים",
     "filePostProcessFailed": "העיבוד המשלים לא הסתיים, ולכן התמלול נשמר כפי שהוא.",
     "fileTranscriptionFailedTitle": "תמלול הקובץ נכשל",
-    "transcriptionFailedTitle": "התמלול נכשל"
+    "transcriptionFailedTitle": "התמלול נכשל",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} שגיאה",
@@ -1184,7 +1186,9 @@
     "stopRecording": "סיום ההקלטה",
     "stopFailed": "לא ניתן לסיים את ההקלטה. לחצו על המיקרופון כדי לנסות שוב.",
     "refineOn": "ההכתבה הזו תלוטש · לחצו כדי לדלג",
-    "refineOff": "ההכתבה הזו לא תלוטש · לחצו כדי ללטש"
+    "refineOff": "ההכתבה הזו לא תלוטש · לחצו כדי ללטש",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "ייתכן ש-{{name}} חוסם קיצור דרך אחד",

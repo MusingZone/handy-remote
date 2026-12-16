@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Colagem confiável (Beta)",
-        "description": "Restaura a área de transferência somente depois que o aplicativo de destino realmente lê a transcrição, em vez de após um atraso fixo. Serve para corrigir a colagem do conteúdo antigo da área de transferência quando o sistema está sobrecarregado. Requer um método de colar via área de transferência; apenas macOS e Windows."
+        "description": "Restaura a área de transferência somente depois que o aplicativo de destino realmente lê a transcrição, em vez de após um atraso fixo. Serve para corrigir a colagem do conteúdo antigo da área de transferência quando o sistema está sobrecarregado. Requer um método de colar via área de transferência; apenas macOS e Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Buffer de gravação extra",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Transcrito sem pós-processamento",
     "filePostProcessFailed": "O pós-processamento não terminou, então a transcrição foi salva como está.",
     "fileTranscriptionFailedTitle": "Falha na transcrição do arquivo",
-    "transcriptionFailedTitle": "Falha na transcrição"
+    "transcriptionFailedTitle": "Falha na transcrição",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} erro",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Terminar gravação",
     "stopFailed": "Não foi possível terminar a gravação. Clique no microfone para tentar novamente.",
     "refineOn": "Este ditado será refinado · clique para pular",
-    "refineOff": "Este ditado não será refinado · clique para refinar"
+    "refineOff": "Este ditado não será refinado · clique para refinar",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} pode estar bloqueando 1 atalho",

@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Dán đáng tin cậy (Beta)",
-        "description": "Chỉ khôi phục bảng nhớ tạm sau khi ứng dụng đích thực sự đọc bản chép lời, thay vì sau một độ trễ cố định. Nhằm khắc phục việc nội dung bảng nhớ tạm cũ bị dán khi hệ thống bị tải nặng. Cần một phương thức dán qua bảng nhớ tạm; chỉ dành cho macOS và Windows."
+        "description": "Chỉ khôi phục bảng nhớ tạm sau khi ứng dụng đích thực sự đọc bản chép lời, thay vì sau một độ trễ cố định. Nhằm khắc phục việc nội dung bảng nhớ tạm cũ bị dán khi hệ thống bị tải nặng. Cần một phương thức dán qua bảng nhớ tạm; chỉ dành cho macOS và Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Bộ đệm ghi âm thêm",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Đã chép lời không qua xử lý sau",
     "filePostProcessFailed": "Xử lý sau chưa hoàn tất nên bản chép lời được lưu nguyên trạng.",
     "fileTranscriptionFailedTitle": "Phiên âm tệp thất bại",
-    "transcriptionFailedTitle": "Phiên âm thất bại"
+    "transcriptionFailedTitle": "Phiên âm thất bại",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} lỗi",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Kết thúc ghi âm",
     "stopFailed": "Không thể kết thúc ghi âm. Nhấp vào micrô để thử lại.",
     "refineOn": "Sẽ trau chuốt lần đọc này · bấm để bỏ qua",
-    "refineOff": "Không trau chuốt lần đọc này · bấm để bật lại"
+    "refineOff": "Không trau chuốt lần đọc này · bấm để bật lại",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} có thể đang chặn 1 phím tắt",

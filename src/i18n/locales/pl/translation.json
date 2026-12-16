@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Niezawodne wklejanie (Beta)",
-        "description": "Przywracaj schowek dopiero po tym, jak docelowa aplikacja faktycznie odczyta transkrypcję, a nie po ustalonym opóźnieniu. Ma naprawić wklejanie starej zawartości schowka przy obciążeniu systemu. Wymaga metody wklejania przez schowek; tylko macOS i Windows."
+        "description": "Przywracaj schowek dopiero po tym, jak docelowa aplikacja faktycznie odczyta transkrypcję, a nie po ustalonym opóźnieniu. Ma naprawić wklejanie starej zawartości schowka przy obciążeniu systemu. Wymaga metody wklejania przez schowek; tylko macOS i Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Dodatkowy bufor nagrywania",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Przetranskrybowano bez postprocesu",
     "filePostProcessFailed": "Postproces nie został ukończony, więc transkrypcja została zapisana bez zmian.",
     "fileTranscriptionFailedTitle": "Transkrypcja pliku nie powiodła się",
-    "transcriptionFailedTitle": "Transkrypcja nie powiodła się"
+    "transcriptionFailedTitle": "Transkrypcja nie powiodła się",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} błąd",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Zakończ nagrywanie",
     "stopFailed": "Nie udało się zakończyć nagrywania. Kliknij mikrofon, aby spróbować ponownie.",
     "refineOn": "To dyktowanie zostanie dopracowane · kliknij, aby pominąć",
-    "refineOff": "To dyktowanie nie zostanie dopracowane · kliknij, aby dopracować"
+    "refineOff": "To dyktowanie nie zostanie dopracowane · kliknij, aby dopracować",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} może blokować 1 skrót",

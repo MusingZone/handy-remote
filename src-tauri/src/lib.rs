@@ -23,6 +23,7 @@ mod managers;
 mod memory;
 mod notices;
 mod overlay;
+mod paste_target;
 mod paste_tx;
 pub mod portable;
 #[cfg(target_os = "linux")]
@@ -412,6 +413,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Create the recording overlay window (hidden by default)
     utils::create_recording_overlay(app_handle);
+    #[cfg(target_os = "windows")]
+    paste_target::init_focus_monitor();
 
     // Fork: voice-feedback state in the tray, and a warm tunnel to the RDP caret helper.
     voice_feedback::start_watch(app_handle);
@@ -803,6 +806,8 @@ pub fn run(cli_args: CliArgs) {
             is_no_tray_flag_set,
             commands::cancel_operation,
             commands::stop_recording,
+            commands::insert_pending_transcript,
+            commands::dismiss_pending_transcript,
             commands::set_refine_skipped,
             commands::is_portable,
             commands::is_update_checks_locked,

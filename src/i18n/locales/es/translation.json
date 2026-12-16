@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Pegado fiable (Beta)",
-        "description": "Restaura el portapapeles solo después de que la aplicación de destino lea realmente la transcripción, en lugar de tras un retraso fijo. Pensado para corregir que se pegue el contenido antiguo del portapapeles cuando el sistema está cargado. Requiere un método de pegado por portapapeles; solo macOS y Windows."
+        "description": "Restaura el portapapeles solo después de que la aplicación de destino lea realmente la transcripción, en lugar de tras un retraso fijo. Pensado para corregir que se pegue el contenido antiguo del portapapeles cuando el sistema está cargado. Requiere un método de pegado por portapapeles; solo macOS y Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Búfer de grabación adicional",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Transcrito sin post proceso",
     "filePostProcessFailed": "El post proceso no terminó, así que la transcripción se guardó tal cual.",
     "fileTranscriptionFailedTitle": "Error al transcribir el archivo",
-    "transcriptionFailedTitle": "Error de transcripción"
+    "transcriptionFailedTitle": "Error de transcripción",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} error",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Finalizar grabación",
     "stopFailed": "No se pudo finalizar la grabación. Haz clic en el micrófono para reintentar.",
     "refineOn": "Se pulirá este dictado · haz clic para omitirlo",
-    "refineOff": "No se pulirá este dictado · haz clic para pulirlo"
+    "refineOff": "No se pulirá este dictado · haz clic para pulirlo",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} puede estar bloqueando 1 atajo",

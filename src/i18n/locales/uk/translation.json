@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Надійна вставка (Beta)",
-        "description": "Відновлювати буфер обміну лише після того, як цільова програма справді прочитає транскрипцію, а не через фіксовану затримку. Призначено для усунення вставки старого вмісту буфера обміну під навантаженням на систему. Потрібен метод вставки через буфер обміну; лише macOS і Windows."
+        "description": "Відновлювати буфер обміну лише після того, як цільова програма справді прочитає транскрипцію, а не через фіксовану затримку. Призначено для усунення вставки старого вмісту буфера обміну під навантаженням на систему. Потрібен метод вставки через буфер обміну; лише macOS і Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Додатковий буфер запису",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Розшифровано без постобробки",
     "filePostProcessFailed": "Постобробка не завершилася, тому розшифровку збережено як є.",
     "fileTranscriptionFailedTitle": "Помилка транскрипції файлу",
-    "transcriptionFailedTitle": "Помилка транскрипції"
+    "transcriptionFailedTitle": "Помилка транскрипції",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} помилка",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Завершити запис",
     "stopFailed": "Не вдалося завершити запис. Натисніть на мікрофон, щоб спробувати ще раз.",
     "refineOn": "Цей диктант буде відредаговано · натисніть, щоб пропустити",
-    "refineOff": "Цей диктант не буде відредаговано · натисніть, щоб увімкнути"
+    "refineOff": "Цей диктант не буде відредаговано · натисніть, щоб увімкнути",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} може блокувати 1 комбінацію клавіш",

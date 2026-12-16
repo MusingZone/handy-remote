@@ -27,6 +27,18 @@ pub fn stop_recording(app: AppHandle) -> Result<(), String> {
         })
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn insert_pending_transcript(app: AppHandle) -> Result<(), String> {
+    crate::paste_target::insert_pending(&app)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn dismiss_pending_transcript(app: AppHandle) {
+    crate::paste_target::dismiss_pending(&app);
+}
+
 /// Fork: the overlay's refine switch, for the dictation in progress only.
 #[tauri::command]
 #[specta::specta]

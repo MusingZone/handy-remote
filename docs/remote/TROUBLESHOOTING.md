@@ -72,6 +72,41 @@ including microphone startup, in both Live and Minimal overlays. This does not
 activate the overlay or change the paste target. The **X** still cancels and
 discards the take; it is not the finish button.
 
+### You switch applications while Handy is transcribing
+
+Handy remembers the window and focused input when recording starts. If you move
+to another window or clearly switch inputs before completion, it will not type
+into the new foreground application. The finished text remains in History, and
+the overlay offers **Insert at Original** for ten minutes. Handy publishes it to
+the clipboard only when the clipboard has not changed since the recording
+started; a newer user copy always wins.
+That action restores the original window and focus, pastes there using your
+paste method and trailing-space preference, and intentionally does not send
+auto-submit Enter. If the original window is closed or its input can no longer
+be verified, Handy keeps the full text in History and reports that without
+overwriting a newer clipboard copy.
+
+Starting another recording or dismissing the prompt removes the insert button;
+it does not remove the History entry.
+
+On Windows, clipboard paste delivery is now receipt-sequenced by default. A
+clipboard read alone is not treated as proof that the intended input consumed the text.
+Handy additionally checks that the original input's UIA text/value changed to
+include the new transcript. If that application exposes no verifiable text, or
+the paste cannot be confirmed within the bounded wait, Handy leaves the text on
+the clipboard and reports the uncertainty instead of restoring stale clipboard
+contents. This deliberately favors recoverability over assuming that a
+background clipboard reader was the target.
+
+Incremental streaming uses one paste configuration for the whole recording:
+changing paste settings affects the next dictation, not half of the current one.
+When **Copy to clipboard** is enabled, streaming waits for final text and uses
+one final paste so the clipboard contains the complete transcript, not the last
+fragment or a lone trailing space.
+
+If WAV persistence fails, Handy still creates a text-only History entry. Audio
+playback, retranscription, and the player are omitted for that entry.
+
 The microphone button is disabled after a stop request and disappears when
 processing starts. Repeated or late clicks never start another recording. If the
 request fails, an inline message is shown and the microphone can be clicked again.

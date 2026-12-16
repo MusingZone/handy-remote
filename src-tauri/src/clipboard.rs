@@ -7,7 +7,7 @@ use log::info;
 use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
-use std::sync::{mpsc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -18,6 +18,65 @@ use crate::utils::{is_gnome_wayland, is_kde_wayland, is_wayland};
 /// Serializes pastes: overlapping ones would restore each other's transcript as
 /// the user's clipboard. Only taken by `paste`, which never runs on the main thread.
 static PASTE_LOCK: Mutex<()> = Mutex::new(());
+fn lock_paste() -> std::sync::MutexGuard<'static, ()> {
+    PASTE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn try_lock_paste() -> Option<std::sync::MutexGuard<'static, ()>> {
+    PASTE_LOCK.try_lock().ok()
+}
+
+pub(crate) type PasteConfirmation = Arc<dyn Fn() -> bool + Send + Sync>;
+type PreparePasteConfirmation = Arc<dyn Fn(&str) -> Option<PasteConfirmation> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct PasteGuard {
+    matches: Arc<dyn Fn() -> bool + Send + Sync>,
+    prepare_confirmation: PreparePasteConfirmation,
+    #[cfg(target_os = "windows")]
+    expected_clipboard_sequence: Option<u32>,
+}
+
+impl PasteGuard {
+    pub(crate) fn new(
+        matches: impl Fn() -> bool + Send + Sync + 'static,
+        prepare_confirmation: impl Fn(&str) -> Option<PasteConfirmation> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            matches: Arc::new(matches),
+            prepare_confirmation: Arc::new(prepare_confirmation),
+            #[cfg(target_os = "windows")]
+            expected_clipboard_sequence: None,
+        }
+    }
+
+    pub(crate) fn matches(&self) -> bool {
+        (self.matches)()
+    }
+
+    pub(crate) fn prepare_confirmation(&self, text: &str) -> Option<PasteConfirmation> {
+        (self.prepare_confirmation)(text)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn with_clipboard_sequence(mut self, sequence: u32) -> Self {
+        self.expected_clipboard_sequence = Some(sequence);
+        self
+    }
+
+    pub(crate) fn expected_clipboard_sequence(&self) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        {
+            self.expected_clipboard_sequence
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+}
 
 /// Runs `f` with the shared Enigo on the main thread (macOS TIS APIs require it)
 /// and waits for the result. Runs inline if already on the main thread, so no deadlock.
@@ -60,6 +119,285 @@ fn write_text_to_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), Str
         .map_err(|e| format!("Failed to write to clipboard: {}", e))
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn keep_on_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), String> {
+    let _paste = lock_paste();
+    write_text_to_clipboard(app_handle, text)
+}
+
+#[derive(Clone)]
+pub(crate) struct ClipboardGuardToken {
+    #[cfg(target_os = "windows")]
+    sequence: u32,
+    #[cfg(not(target_os = "windows"))]
+    expected: String,
+}
+
+#[cfg(target_os = "windows")]
+impl ClipboardGuardToken {
+    pub(crate) fn sequence(&self) -> u32 {
+        self.sequence
+    }
+}
+
+fn clipboard_sequence_unchanged(expected: u32, current: u32) -> bool {
+    expected == current
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn prepare_unicode_clipboard_handle(
+    text: &str,
+) -> Result<windows::Win32::Foundation::HGLOBAL, String> {
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)
+        .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+    let data = GlobalLock(handle) as *mut u16;
+    if data.is_null() {
+        let _ = GlobalFree(Some(handle));
+        return Err("GlobalLock failed".into());
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), data, wide.len());
+    let _ = GlobalUnlock(handle);
+    Ok(handle)
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_owner(app_handle: &AppHandle) -> Result<windows::Win32::Foundation::HWND, String> {
+    app_handle
+        .get_webview_window("recording_overlay")
+        .or_else(|| app_handle.get_webview_window("main"))
+        .ok_or("Handy clipboard owner window is unavailable".to_string())?
+        .hwnd()
+        .map_err(|e| format!("Failed to get clipboard owner HWND: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn replace_unicode_clipboard(
+    owner: windows::Win32::Foundation::HWND,
+    prepared: windows::Win32::Foundation::HGLOBAL,
+    rollback: Option<windows::Win32::Foundation::HGLOBAL>,
+    expected_sequence: Option<u32>,
+) -> Result<Option<u32>, String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    if let Err(error) = OpenClipboard(Some(owner)) {
+        let _ = GlobalFree(Some(prepared));
+        if let Some(rollback) = rollback {
+            let _ = GlobalFree(Some(rollback));
+        }
+        return Err(format!("OpenClipboard failed: {error}"));
+    }
+    if expected_sequence.is_some_and(|expected| {
+        !clipboard_sequence_unchanged(expected, GetClipboardSequenceNumber())
+    }) {
+        let _ = CloseClipboard();
+        let _ = GlobalFree(Some(prepared));
+        if let Some(rollback) = rollback {
+            let _ = GlobalFree(Some(rollback));
+        }
+        return Ok(None);
+    }
+    let cleared = EmptyClipboard();
+    if let Err(error) = cleared {
+        let _ = CloseClipboard();
+        let _ = GlobalFree(Some(prepared));
+        if let Some(rollback) = rollback {
+            let _ = GlobalFree(Some(rollback));
+        }
+        return Err(format!("EmptyClipboard failed: {error}"));
+    }
+    if let Err(error) = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(prepared.0))) {
+        let _ = GlobalFree(Some(prepared));
+        if let Some(rollback) = rollback {
+            if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(rollback.0))).is_err() {
+                let _ = GlobalFree(Some(rollback));
+            }
+        }
+        let _ = CloseClipboard();
+        return Err(format!("SetClipboardData failed: {error}"));
+    }
+    if let Some(rollback) = rollback {
+        let _ = GlobalFree(Some(rollback));
+    }
+    let closed = CloseClipboard();
+    closed.map_err(|e| format!("CloseClipboard failed: {e}"))?;
+    let sequence = GetClipboardSequenceNumber();
+    Ok(Some(sequence))
+}
+
+/// Captures the clipboard generation at recording start. Deferred retention
+/// may publish only if that generation is still current.
+pub(crate) fn capture_guard_token(app_handle: &AppHandle) -> Option<ClipboardGuardToken> {
+    // A newer recording may start before the previous detached paste settles.
+    // Never snapshot its temporary clipboard generation. Failing to retain is
+    // safer than delaying recording or naming the wrong ownership generation.
+    let _paste = try_lock_paste()?;
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        let _ = app_handle;
+        Some(ClipboardGuardToken {
+            sequence: unsafe { GetClipboardSequenceNumber() },
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(ClipboardGuardToken {
+            expected: app_handle.clipboard().read_text().ok()?,
+        })
+    }
+}
+
+/// Publishes text only if the clipboard is still at `expected`.
+pub(crate) fn keep_on_clipboard_marked_if_unchanged(
+    app_handle: &AppHandle,
+    text: &str,
+    expected: &ClipboardGuardToken,
+) -> Result<Option<ClipboardGuardToken>, String> {
+    let _paste = lock_paste();
+    #[cfg(target_os = "windows")]
+    {
+        let owner = clipboard_owner(app_handle)?;
+        let previous_text = app_handle
+            .clipboard()
+            .read_text()
+            .ok()
+            .filter(|value| !value.is_empty());
+        unsafe {
+            let prepared = prepare_unicode_clipboard_handle(text)?;
+            let rollback = previous_text
+                .as_deref()
+                .map(|text| prepare_unicode_clipboard_handle(text))
+                .transpose()?;
+            Ok(
+                replace_unicode_clipboard(owner, prepared, rollback, Some(expected.sequence))?
+                    .map(|sequence| ClipboardGuardToken { sequence }),
+            )
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if app_handle.clipboard().read_text().ok().as_deref() != Some(expected.expected.as_str()) {
+            return Ok(None);
+        }
+        write_text_to_clipboard(app_handle, text)?;
+        Ok(Some(ClipboardGuardToken {
+            expected: text.to_string(),
+        }))
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+unsafe fn replace_unicode_clipboard_for_test(
+    owner: windows::Win32::Foundation::HWND,
+    text: &str,
+    expected_sequence: Option<u32>,
+) -> Result<Option<u32>, String> {
+    let prepared = prepare_unicode_clipboard_handle(text)?;
+    replace_unicode_clipboard(owner, prepared, None, expected_sequence)
+}
+
+#[cfg(all(test, target_os = "windows"))]
+fn create_test_clipboard_owner() -> windows::Win32::Foundation::HWND {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!("HandyClipboardTestOwner"),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            1,
+            1,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .expect("create clipboard owner window")
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+unsafe fn read_unicode_clipboard(
+    owner: windows::Win32::Foundation::HWND,
+) -> Result<String, String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    OpenClipboard(Some(owner)).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+    let result = (|| {
+        let data = GetClipboardData(CF_UNICODETEXT.0 as u32)
+            .map_err(|e| format!("GetClipboardData failed: {e}"))?;
+        let handle = HGLOBAL(data.0);
+        let size = GlobalSize(handle);
+        if size == 0 {
+            return Err("empty clipboard global".to_string());
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            return Err("GlobalLock failed".to_string());
+        }
+        let units = std::slice::from_raw_parts(ptr, size / 2);
+        let end = units
+            .iter()
+            .position(|value| *value == 0)
+            .unwrap_or(units.len());
+        let value = String::from_utf16_lossy(&units[..end]);
+        let _ = GlobalUnlock(handle);
+        Ok(value)
+    })();
+    let _ = CloseClipboard();
+    result
+}
+
+/// Rewrites `text` only while the marked clipboard still has the value Handy
+/// published. A user copy made after publication wins and is never clobbered.
+pub(crate) fn keep_on_clipboard_if_unchanged(
+    app_handle: &AppHandle,
+    text: &str,
+    token: &ClipboardGuardToken,
+) -> Result<bool, String> {
+    let _paste = lock_paste();
+    #[cfg(target_os = "windows")]
+    {
+        let owner = clipboard_owner(app_handle)?;
+        unsafe {
+            let prepared = prepare_unicode_clipboard_handle(text);
+            match prepared.and_then(|prepared| {
+                let rollback = prepare_unicode_clipboard_handle(text).ok();
+                replace_unicode_clipboard(owner, prepared, rollback, Some(token.sequence))
+            }) {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let current = app_handle.clipboard().read_text().ok();
+        if current.as_deref() != Some(token.expected.as_str()) {
+            return Ok(false);
+        }
+        write_text_to_clipboard(app_handle, text)?;
+        Ok(true)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn finish_clipboard_paste(
     paste_result: Result<(), String>,
     paste_delay_after_ms: u64,
@@ -77,12 +415,16 @@ fn paste_via_clipboard(
     paste_method: &PasteMethod,
     paste_delay_ms: u64,
     paste_delay_after_ms: u64,
-) -> Result<(), String> {
+    guard: Option<&PasteGuard>,
+) -> Result<PasteDelivery, String> {
+    #[cfg(not(target_os = "windows"))]
     let clipboard = app_handle.clipboard();
+    #[cfg(not(target_os = "windows"))]
     let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
     // Only probe for an image when there is no text to restore. Text is by far the
     // common case, and reading an image decodes the full bitmap, so this keeps the
     // text path exactly as cheap as it was before.
+    #[cfg(not(target_os = "windows"))]
     let saved_image = if saved_text.is_none() {
         clipboard.read_image().ok().map(|image| image.to_owned())
     } else {
@@ -107,19 +449,28 @@ fn paste_via_clipboard(
     };
 
     // Write text to clipboard first
-    if let Err(e) = write_text_to_clipboard(app_handle, text) {
+    let written = write_text_to_clipboard(app_handle, text);
+    if written.is_err() {
         #[cfg(target_os = "linux")]
         if let Some(saved) = saved_primary {
             crate::primary_selection::restore(saved);
         }
-        return Err(e);
     }
+    written?;
 
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
+    if guard.is_some_and(|guard| !guard.matches()) {
+        #[cfg(target_os = "linux")]
+        if let Some(saved) = saved_primary {
+            crate::primary_selection::restore(saved);
+        }
+        return Ok(PasteDelivery::Diverted);
+    }
+
     // Capture key injection errors so the original clipboard is restored before
     // propagating them to the caller.
-    let paste_result = (|| -> Result<(), String> {
+    let paste_result = (|| -> Result<PasteDelivery, String> {
         // Send paste key combo
         #[cfg(target_os = "linux")]
         let key_combo_sent = try_send_key_combo_linux(paste_method);
@@ -127,41 +478,71 @@ fn paste_via_clipboard(
         #[cfg(not(target_os = "linux"))]
         let key_combo_sent = false;
 
+        if guard.is_some_and(|guard| !guard.matches()) {
+            return Ok(PasteDelivery::Diverted);
+        }
+
         // Fall back to enigo if no native tool handled it
         if !key_combo_sent {
             let paste_method = *paste_method;
-            with_enigo(app_handle, move |enigo| match paste_method {
-                // The legacy path cannot detect a mistimed chord, so it keeps the
-                // conservative 100ms modifier hold.
-                PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo, 100),
-                PasteMethod::CtrlShiftV => input::send_paste_ctrl_shift_v(enigo, 100),
-                PasteMethod::ShiftInsert => input::send_paste_shift_insert(enigo, 100),
-                _ => Err("Invalid paste method for clipboard paste".into()),
-            })?;
+            let guard = guard.cloned();
+            return with_enigo(app_handle, move |enigo| {
+                if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+                    return Ok(PasteDelivery::Diverted);
+                }
+                match paste_method {
+                    // The legacy path cannot detect a mistimed chord, so it keeps the
+                    // conservative 100ms modifier hold.
+                    PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo, 100),
+                    PasteMethod::CtrlShiftV => input::send_paste_ctrl_shift_v(enigo, 100),
+                    PasteMethod::ShiftInsert => input::send_paste_shift_insert(enigo, 100),
+                    _ => Err("Invalid paste method for clipboard paste".into()),
+                }?;
+                Ok(PasteDelivery::Pasted)
+            });
         }
 
-        Ok(())
+        Ok(PasteDelivery::Pasted)
     })();
 
-    finish_clipboard_paste(paste_result, paste_delay_after_ms, || {
-        // Restore original clipboard content even when key injection failed.
-        // Text takes priority so this path stays identical to the previous behavior;
-        // an image is only restored when the clipboard held no text at all, which is
-        // the case that used to silently wipe screenshots.
-        if let Some(clipboard_content) = saved_text {
-            let _ = write_text_to_clipboard(app_handle, &clipboard_content);
-        } else if let Some(image) = saved_image {
-            info!("Restoring image to clipboard");
-            let _ = clipboard.write_image(&image);
-        } else {
-            // Nothing was there to begin with — don't leave the transcription behind.
-            let _ = clipboard.clear();
+    if matches!(&paste_result, Ok(PasteDelivery::Diverted)) {
+        return Ok(PasteDelivery::Diverted);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::sleep(Duration::from_millis(paste_delay_after_ms));
+        if let Err(error) = paste_result {
+            log::error!(
+                "Clipboard paste injection failed; transcript remains on clipboard: {error}"
+            );
         }
-        #[cfg(target_os = "linux")]
-        if let Some(saved) = saved_primary {
-            crate::primary_selection::restore(saved);
-        }
-    })
+        Ok(PasteDelivery::Unconfirmed)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        finish_clipboard_paste(paste_result.map(|_| ()), paste_delay_after_ms, || {
+            // Restore original clipboard content even when key injection failed.
+            // Text takes priority so this path stays identical to the previous behavior;
+            // an image is only restored when the clipboard held no text at all, which is
+            // the case that used to silently wipe screenshots.
+            if let Some(clipboard_content) = saved_text {
+                let _ = write_text_to_clipboard(app_handle, &clipboard_content);
+            } else if let Some(image) = saved_image {
+                info!("Restoring image to clipboard");
+                let _ = clipboard.write_image(&image);
+            } else {
+                // Nothing was there to begin with — don't leave the transcription behind.
+                let _ = clipboard.clear();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(saved) = saved_primary {
+                crate::primary_selection::restore(saved);
+            }
+        })?;
+        Ok(PasteDelivery::Pasted)
+    }
 }
 
 /// Sends the paste key combination with the first Linux-native tool that works.
@@ -815,19 +1196,28 @@ fn paste_via_external_script(text: &str, script_path: &str) -> Result<(), String
 fn paste_direct(
     text: &str,
     app_handle: &AppHandle,
+    guard: Option<PasteGuard>,
     #[cfg(target_os = "linux")] typing_tool: TypingTool,
-) -> Result<(), String> {
+) -> Result<PasteDelivery, String> {
+    if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+        return Ok(PasteDelivery::Diverted);
+    }
     #[cfg(target_os = "linux")]
     {
         if try_direct_typing_linux(text, typing_tool)? {
-            return Ok(());
+            return Ok(PasteDelivery::Pasted);
         }
         info!("Falling back to enigo for direct text input");
     }
 
     let text = text.to_string();
     with_enigo(app_handle, move |enigo| {
-        input::paste_text_direct(enigo, &text)
+        if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+            Ok(PasteDelivery::Diverted)
+        } else {
+            input::paste_text_direct(enigo, &text)?;
+            Ok(PasteDelivery::Pasted)
+        }
     })
 }
 
@@ -884,6 +1274,10 @@ pub enum PasteOutcome {
     Pasted,
     /// The focused window takes no input from Handy, so nothing arrived.
     Blocked,
+    /// The paste destination changed before input was sent.
+    Diverted,
+    /// Input may have been sent, but the target did not confirm consumption.
+    Unconfirmed,
 }
 
 /// Whether `paste_method` works by sending keystrokes to the focused window.
@@ -897,49 +1291,189 @@ fn sends_keys(paste_method: PasteMethod) -> bool {
     }
 }
 
+fn use_reliable_paste(user_setting: bool, is_windows: bool) -> bool {
+    user_setting || is_windows
+}
+
 /// Pastes `text` into the focused app. Call from a worker thread, never the main
 /// thread: it sleeps between steps (input injection hops via `with_enigo`).
+#[allow(dead_code)]
 pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
     let settings = get_settings(&app_handle);
-    paste_with(text, app_handle, settings)
+    paste_with(text, app_handle, settings, None)
+}
+
+pub(crate) fn paste_for_session(
+    text: String,
+    app_handle: AppHandle,
+    session: u64,
+) -> Result<PasteOutcome, String> {
+    let settings = get_settings(&app_handle);
+    paste_for_session_with_settings(text, app_handle, session, settings)
+}
+
+pub(crate) fn paste_for_session_with_settings(
+    text: String,
+    app_handle: AppHandle,
+    session: u64,
+    settings: AppSettings,
+) -> Result<PasteOutcome, String> {
+    paste_with(
+        text,
+        app_handle,
+        settings,
+        Some(crate::paste_target::guard_for_session(session)),
+    )
 }
 
 /// Pastes part of a dictation that is still recording: no trailing space and
 /// no auto-submit, which belong to the dictation's end.
-pub fn paste_fragment(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
-    let mut settings = get_settings(&app_handle);
+fn settings_for_fragment(mut settings: AppSettings) -> AppSettings {
     settings.append_trailing_space = false;
     settings.auto_submit = false;
-    paste_with(text, app_handle, settings)
+    settings.clipboard_handling = ClipboardHandling::DontModify;
+    settings
+}
+
+pub(crate) fn paste_fragment(
+    text: String,
+    app_handle: AppHandle,
+    session: u64,
+    settings: AppSettings,
+) -> Result<PasteOutcome, String> {
+    let settings = settings_for_fragment(settings);
+    paste_with(
+        text,
+        app_handle,
+        settings,
+        Some(crate::paste_target::guard_for_session(session)),
+    )
+}
+
+pub(crate) fn paste_deferred(
+    text: String,
+    app_handle: AppHandle,
+    guard: Option<PasteGuard>,
+) -> Result<PasteOutcome, String> {
+    let mut settings = get_settings(&app_handle);
+    if settings.paste_method == PasteMethod::None {
+        return Err("Cannot insert deferred text while paste method is disabled".into());
+    }
+    settings.auto_submit = false;
+    paste_with(text, app_handle, settings, guard)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamFinalization {
+    None,
+    TrailingSpace,
+    SubmitOnly,
+}
+
+fn stream_finalization(settings: &AppSettings) -> StreamFinalization {
+    if !matches!(
+        settings.paste_method,
+        PasteMethod::Direct
+            | PasteMethod::CtrlV
+            | PasteMethod::CtrlShiftV
+            | PasteMethod::ShiftInsert
+    ) {
+        return StreamFinalization::None;
+    }
+    if settings.append_trailing_space {
+        StreamFinalization::TrailingSpace
+    } else if settings.auto_submit {
+        StreamFinalization::SubmitOnly
+    } else {
+        StreamFinalization::None
+    }
+}
+
+/// Completes terminal-only behavior when incremental paste already delivered
+/// the whole transcript.
+pub(crate) fn finish_stream_for_session(
+    app_handle: AppHandle,
+    session: u64,
+    mut settings: AppSettings,
+) -> Result<PasteOutcome, String> {
+    match stream_finalization(&settings) {
+        StreamFinalization::None => return Ok(PasteOutcome::Pasted),
+        StreamFinalization::TrailingSpace => {
+            settings.append_trailing_space = false;
+            return paste_with(
+                " ".to_string(),
+                app_handle,
+                settings,
+                Some(crate::paste_target::guard_for_session(session)),
+            );
+        }
+        StreamFinalization::SubmitOnly => {}
+    }
+
+    let _paste = lock_paste();
+    let guard = crate::paste_target::guard_for_session(session);
+    if !guard.matches() {
+        return Ok(PasteOutcome::Diverted);
+    }
+    if crate::utils::foreground_window_is_elevated() {
+        return Ok(PasteOutcome::Blocked);
+    }
+    with_enigo(&app_handle, move |enigo| {
+        if !guard.matches() {
+            return Ok(PasteOutcome::Diverted);
+        }
+        send_return_key(enigo, settings.auto_submit_key)?;
+        Ok(PasteOutcome::Pasted)
+    })
 }
 
 fn paste_with(
     text: String,
     app_handle: AppHandle,
     settings: AppSettings,
+    guard: Option<PasteGuard>,
 ) -> Result<PasteOutcome, String> {
-    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _paste = lock_paste();
+
+    if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+        return Ok(PasteOutcome::Diverted);
+    }
 
     // Windows drops the keystrokes Handy sends to an elevated window and may
     // not say so, so ask before pasting instead of trusting the result. The
     // paste still runs as usual; only what Handy reports changes.
     let blocked =
         sends_keys(settings.paste_method) && crate::utils::foreground_window_is_elevated();
-    let result = paste_as_configured(text, app_handle, settings);
+    let result = paste_as_configured(text, app_handle, settings, guard);
     if !blocked {
-        return result.map(|()| PasteOutcome::Pasted);
+        return result.map(|delivery| match delivery {
+            PasteDelivery::Pasted => PasteOutcome::Pasted,
+            PasteDelivery::Diverted => PasteOutcome::Diverted,
+            PasteDelivery::Unconfirmed => PasteOutcome::Unconfirmed,
+        });
     }
-    if let Err(e) = result {
+    if let Err(e) = result.as_ref() {
         log::warn!("Paste into an elevated window failed: {e}");
     }
-    Ok(PasteOutcome::Blocked)
+    Ok(match result? {
+        PasteDelivery::Pasted | PasteDelivery::Unconfirmed => PasteOutcome::Blocked,
+        PasteDelivery::Diverted => PasteOutcome::Diverted,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteDelivery {
+    Pasted,
+    Diverted,
+    Unconfirmed,
 }
 
 fn paste_as_configured(
     text: String,
     app_handle: AppHandle,
     settings: AppSettings,
-) -> Result<(), String> {
+    guard: Option<PasteGuard>,
+) -> Result<PasteDelivery, String> {
     let paste_method = settings.paste_method;
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
@@ -962,21 +1496,24 @@ fn paste_as_configured(
             info!("PasteMethod::None selected - skipping paste action");
         }
         PasteMethod::Direct => {
-            paste_direct(
+            let delivery = paste_direct(
                 &text,
                 &app_handle,
+                guard.clone(),
                 #[cfg(target_os = "linux")]
                 settings.typing_tool,
             )?;
+            if delivery != PasteDelivery::Pasted {
+                return Ok(delivery);
+            }
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
-            // Debug-gated receipt-sequenced paste (#502): restore the clipboard
-            // after the target actually reads the transcript, not on a timer.
-            // On success it fully handles the paste (including auto-submit and
-            // clipboard handling) asynchronously; on failure fall through to
-            // the legacy path untouched.
+            // Windows uses receipt-sequenced paste unconditionally so a default
+            // build cannot restore over an unconsumed transcript. macOS retains
+            // the debug-gated setting. On Windows the transaction additionally
+            // waits for target-specific UIA confirmation before restore.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if settings.reliable_paste {
+            if use_reliable_paste(settings.reliable_paste, cfg!(target_os = "windows")) {
                 // Runs entirely on the main thread, as it requires.
                 let (text, app) = (text.clone(), app_handle.clone());
                 let (auto_submit, auto_submit_key, clipboard_handling) = (
@@ -984,31 +1521,98 @@ fn paste_as_configured(
                     settings.auto_submit_key,
                     settings.clipboard_handling,
                 );
+                let reliable_guard = guard.clone();
                 let reliable_result = with_enigo(&app_handle, move |enigo| {
+                    if reliable_guard
+                        .as_ref()
+                        .is_some_and(|guard| !guard.matches())
+                    {
+                        return Ok(crate::paste_tx::ReliablePasteStart::Complete(
+                            crate::paste_tx::ReliablePasteAttempt::Diverted,
+                        ));
+                    }
+                    let confirmation = reliable_guard
+                        .as_ref()
+                        .and_then(|guard| guard.prepare_confirmation(&text));
                     crate::paste_tx::try_reliable_paste(
                         &text,
                         &app,
                         &paste_method,
                         enigo,
-                        auto_submit,
-                        auto_submit_key,
-                        clipboard_handling,
+                        crate::paste_tx::ReliablePasteOptions {
+                            auto_submit,
+                            auto_submit_key,
+                            clipboard_handling,
+                            expected_clipboard_sequence: reliable_guard
+                                .as_ref()
+                                .and_then(PasteGuard::expected_clipboard_sequence),
+                            confirmation,
+                            guard: reliable_guard,
+                        },
                     )
                 });
-                match reliable_result {
-                    Ok(()) => return Ok(()),
+                let attempt = match reliable_result {
+                    Ok(crate::paste_tx::ReliablePasteStart::Complete(attempt)) => Some(attempt),
+                    Ok(crate::paste_tx::ReliablePasteStart::Waiting(completion)) => {
+                        match completion
+                            .recv_timeout(crate::paste_tx::RESTORE_TIMEOUT + Duration::from_secs(1))
+                        {
+                            Ok(attempt) => Some(attempt),
+                            Err(error) => {
+                                log::error!(
+                                    "Reliable paste confirmation ended unexpectedly: {error}"
+                                );
+                                Some(crate::paste_tx::ReliablePasteAttempt::Unconfirmed)
+                            }
+                        }
+                    }
                     Err(e) => {
-                        log::warn!("Reliable paste unavailable ({e}); falling back to legacy paste")
+                        log::warn!(
+                            "Reliable paste unavailable ({e}); falling back to legacy paste"
+                        );
+                        None
+                    }
+                };
+                if let Some(attempt) = attempt {
+                    match attempt {
+                        crate::paste_tx::ReliablePasteAttempt::Sent => {
+                            #[cfg(target_os = "windows")]
+                            if auto_submit {
+                                if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+                                    log::warn!(
+                                        "Paste confirmed but target moved before auto-submit"
+                                    );
+                                } else if let Err(error) = with_enigo(&app_handle, move |enigo| {
+                                    send_return_key(enigo, auto_submit_key)
+                                }) {
+                                    log::warn!("Paste confirmed but auto-submit failed: {error}");
+                                }
+                            }
+                            return Ok(PasteDelivery::Pasted);
+                        }
+                        crate::paste_tx::ReliablePasteAttempt::Diverted => {
+                            return Ok(PasteDelivery::Diverted)
+                        }
+                        crate::paste_tx::ReliablePasteAttempt::InjectionFailed => {
+                            return Ok(PasteDelivery::Unconfirmed)
+                        }
+                        crate::paste_tx::ReliablePasteAttempt::Unconfirmed => {
+                            return Ok(PasteDelivery::Unconfirmed)
+                        }
                     }
                 }
             }
-            paste_via_clipboard(
+            let delivery = paste_via_clipboard(
                 &text,
                 &app_handle,
                 &paste_method,
                 paste_delay_ms,
                 paste_delay_after_ms,
-            )?
+                guard.as_ref(),
+            )?;
+            if delivery == PasteDelivery::Diverted {
+                return Ok(delivery);
+            }
         }
         PasteMethod::ExternalScript => {
             let script_path = settings
@@ -1022,6 +1626,9 @@ fn paste_as_configured(
 
     if should_send_auto_submit(settings.auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
+        if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+            return Ok(PasteDelivery::Pasted);
+        }
         let auto_submit_key = settings.auto_submit_key;
         if let Err(error) = with_enigo(&app_handle, move |enigo| {
             send_return_key(enigo, auto_submit_key)
@@ -1035,12 +1642,13 @@ fn paste_as_configured(
         write_text_to_clipboard(&app_handle, &text)?;
     }
 
-    Ok(())
+    Ok(PasteDelivery::Pasted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "windows"))]
     use std::cell::Cell;
 
     #[cfg(target_os = "linux")]
@@ -1157,6 +1765,131 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
         assert!(should_send_auto_submit(true, PasteMethod::ShiftInsert));
     }
 
+    #[test]
+    fn windows_default_always_uses_observable_paste() {
+        assert!(use_reliable_paste(false, true));
+        assert!(!use_reliable_paste(false, false));
+        assert!(use_reliable_paste(true, false));
+    }
+
+    #[test]
+    fn fully_streamed_text_finishes_trailing_space_and_submit_once() {
+        let settings = || AppSettings {
+            paste_method: PasteMethod::CtrlV,
+            append_trailing_space: true,
+            auto_submit: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            stream_finalization(&settings()),
+            StreamFinalization::TrailingSpace
+        );
+
+        let mut no_space = settings();
+        no_space.append_trailing_space = false;
+        assert_eq!(
+            stream_finalization(&no_space),
+            StreamFinalization::SubmitOnly
+        );
+
+        let mut no_terminal_behavior = no_space;
+        no_terminal_behavior.auto_submit = false;
+        assert_eq!(
+            stream_finalization(&no_terminal_behavior),
+            StreamFinalization::None
+        );
+    }
+
+    #[test]
+    fn unsupported_methods_disable_incremental_terminal_actions() {
+        let mut settings = AppSettings::default();
+        settings.append_trailing_space = true;
+        settings.auto_submit = true;
+        for method in [PasteMethod::None, PasteMethod::ExternalScript] {
+            settings.paste_method = method;
+            assert_eq!(stream_finalization(&settings), StreamFinalization::None);
+        }
+    }
+
+    #[test]
+    fn fragment_never_uses_copy_to_clipboard_mode() {
+        let mut settings = AppSettings::default();
+        settings.clipboard_handling = ClipboardHandling::CopyToClipboard;
+        settings.append_trailing_space = true;
+        settings.auto_submit = true;
+
+        let fragment = settings_for_fragment(settings);
+        assert_eq!(fragment.clipboard_handling, ClipboardHandling::DontModify);
+        assert!(!fragment.append_trailing_space);
+        assert!(!fragment.auto_submit);
+    }
+
+    #[test]
+    fn a_new_clipboard_copy_blocks_conditional_rewrite() {
+        assert!(clipboard_sequence_unchanged(41, 41));
+        assert!(!clipboard_sequence_unchanged(41, 42));
+    }
+
+    #[test]
+    fn recording_baseline_capture_fails_fast_while_a_paste_is_active() {
+        let active = lock_paste();
+        assert!(try_lock_paste().is_none());
+        drop(active);
+        assert!(try_lock_paste().is_some());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "mutates the interactive Windows clipboard; run only in an isolated desktop test"]
+    fn win32_clipboard_write_uses_owner_and_atomic_sequence_guard() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let owner = create_test_clipboard_owner();
+        unsafe {
+            let first = replace_unicode_clipboard_for_test(owner, "TRANSCRIPT", None)
+                .expect("publish transcript")
+                .expect("unconditional publish has sequence");
+            assert_eq!(
+                read_unicode_clipboard(owner).expect("read transcript"),
+                "TRANSCRIPT"
+            );
+
+            let replacement =
+                replace_unicode_clipboard_for_test(owner, "TRANSCRIPT RETAINED", Some(first))
+                    .expect("conditional publish")
+                    .expect("same sequence permits publication");
+            assert_eq!(
+                read_unicode_clipboard(owner).expect("read retained transcript"),
+                "TRANSCRIPT RETAINED"
+            );
+
+            let _user_copy = replace_unicode_clipboard_for_test(owner, "USER COPY", None)
+                .expect("publish user copy")
+                .expect("user publish has sequence");
+            assert_eq!(
+                replace_unicode_clipboard_for_test(owner, "TRANSCRIPT", Some(replacement),)
+                    .expect("conditional stale write"),
+                None
+            );
+            assert_eq!(
+                read_unicode_clipboard(owner).expect("read user copy"),
+                "USER COPY"
+            );
+
+            let invalid = HWND(1usize as *mut std::ffi::c_void);
+            assert!(replace_unicode_clipboard_for_test(invalid, "MUST NOT CLEAR", None).is_err());
+            assert_eq!(
+                read_unicode_clipboard(owner).expect("read after failed owner"),
+                "USER COPY"
+            );
+            let _ = DestroyWindow(owner);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn clipboard_is_restored_before_key_injection_error_is_returned() {
         let restored = Cell::new(false);

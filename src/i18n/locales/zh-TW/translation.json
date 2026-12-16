@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "可靠貼上（Beta）",
-        "description": "在目標應用程式真正讀取轉錄文字之後才還原剪貼簿，而不是等待固定延遲。用於解決系統負載較高時貼上舊剪貼簿內容的問題。需要使用剪貼簿類的貼上方式；僅支援 macOS 與 Windows。"
+        "description": "在目標應用程式真正讀取轉錄文字之後才還原剪貼簿，而不是等待固定延遲。用於解決系統負載較高時貼上舊剪貼簿內容的問題。需要使用剪貼簿類的貼上方式；僅支援 macOS 與 Windows。Windows 上此保護一律啟用。"
       },
       "recordingBuffer": {
         "title": "額外錄音緩衝",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "已轉錄，未經後處理",
     "filePostProcessFailed": "後處理未完成，因此按原樣儲存轉錄內容。",
     "fileTranscriptionFailedTitle": "檔案轉錄失敗",
-    "transcriptionFailedTitle": "轉錄失敗"
+    "transcriptionFailedTitle": "轉錄失敗",
+    "pasteTargetUnavailableTitle": "原始輸入框無法使用",
+    "pasteTargetUnavailable": "無法還原原始輸入框。文字已保存在「歷程記錄」中；除非您之後又複製了其他內容，否則仍可從剪貼簿貼上。"
   },
   "notices": {
     "errorOne": "{{n}} 個錯誤",
@@ -1184,7 +1186,9 @@
     "stopRecording": "結束錄音",
     "stopFailed": "無法結束錄音，請點擊麥克風重試。",
     "refineOn": "本次會潤飾 · 點擊略過",
-    "refineOff": "本次不潤飾 · 點擊恢復"
+    "refineOff": "本次不潤飾 · 點擊恢復",
+    "insertAtOriginal": "在原處插入",
+    "textCopied": "文字已複製到剪貼簿。"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 可能正在阻擋 1 個快捷鍵",

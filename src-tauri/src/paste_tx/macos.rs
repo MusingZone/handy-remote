@@ -24,7 +24,10 @@ use objc2_foundation::{NSArray, NSInteger, NSObject, NSString};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
-use super::{evaluate, send_chord, TxState, WaitDecision};
+use super::{
+    evaluate, send_chord, ReliablePasteAttempt, ReliablePasteOptions, ReliablePasteStart, TxState,
+    WaitDecision,
+};
 use crate::clipboard::send_return_key;
 use crate::input::EnigoState;
 use crate::settings::{AutoSubmitKey, ClipboardHandling, PasteMethod};
@@ -108,6 +111,7 @@ struct MacPending {
     /// The transcript, for the `preserve_transcript` re-write at settle time.
     transcript: String,
     settled: bool,
+    guard: Option<crate::clipboard::PasteGuard>,
 }
 
 /// The transaction currently holding the clipboard, if any. A new paste
@@ -139,7 +143,7 @@ fn settle(
 
     // Auto-submit only once the target demonstrably read the transcript;
     // pressing Enter after an unconfirmed paste could submit stale content.
-    if p.auto_submit && receipt_seen {
+    if p.auto_submit && receipt_seen && !p.guard.as_ref().is_some_and(|guard| !guard.matches()) {
         match enigo {
             Some(e) => {
                 let _ = send_return_key(e, p.auto_submit_key);
@@ -158,7 +162,7 @@ fn settle(
         !ownership_lost && NSPasteboard::generalPasteboard().changeCount() == p.change_count;
     if !still_ours {
         info!("[reliable-paste] clipboard changed externally; leaving it untouched");
-    } else if p.preserve_transcript {
+    } else if p.preserve_transcript || !receipt_seen {
         // The user asked for the transcript to stay on the clipboard: replace
         // the concealed promise with plain text so clipboard managers record
         // it and it survives this app exiting.
@@ -239,7 +243,29 @@ fn spawn_waiter(pending: Arc<Mutex<MacPending>>, app_handle: AppHandle) {
         let pending_for_finish = pending.clone();
         let app_for_finish = app_handle.clone();
         let _ = app_handle.run_on_main_thread(move || {
+            let unconfirmed = !receipt_seen
+                && pending_for_finish
+                    .lock()
+                    .map(|pending| {
+                        !pending
+                            .state
+                            .lock()
+                            .map(|state| state.ownership_lost)
+                            .unwrap_or(true)
+                            && NSPasteboard::generalPasteboard().changeCount()
+                                == pending.change_count
+                    })
+                    .unwrap_or(false);
             settle(&pending_for_finish, &app_for_finish, None);
+            if unconfirmed {
+                crate::notices::raise_without_overlay(
+                    &app_for_finish,
+                    crate::notices::Notice::new(
+                        crate::notices::NoticeCode::PasteFailed,
+                        crate::notices::NoticeSource::Dictation,
+                    ),
+                );
+            }
             if let Ok(mut slot) = PENDING.lock() {
                 let is_us = slot
                     .as_ref()
@@ -258,10 +284,19 @@ pub(super) fn run(
     app_handle: &AppHandle,
     paste_method: &PasteMethod,
     enigo: &mut enigo::Enigo,
-    auto_submit: bool,
-    auto_submit_key: AutoSubmitKey,
-    clipboard_handling: ClipboardHandling,
-) -> Result<(), String> {
+    options: ReliablePasteOptions,
+) -> Result<ReliablePasteStart, String> {
+    let ReliablePasteOptions {
+        auto_submit,
+        auto_submit_key,
+        clipboard_handling,
+        expected_clipboard_sequence: _expected_clipboard_sequence,
+        confirmation: _confirmation,
+        guard,
+    } = options;
+    if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+        return Ok(ReliablePasteStart::Complete(ReliablePasteAttempt::Diverted));
+    }
     // Settle any previous transaction first so the snapshot below captures the
     // user's original clipboard, not the previous transcript.
     flush_pending(app_handle, enigo);
@@ -301,17 +336,28 @@ pub(super) fn run(
     if let Ok(mut st) = state.lock() {
         st.injected_at = Some(Instant::now());
     }
-    match send_chord(enigo, paste_method) {
-        Ok(()) => {
-            info!("[reliable-paste] paste chord sent ({paste_method:?})");
+    let mut attempt = ReliablePasteAttempt::Sent;
+    if guard.as_ref().is_some_and(|guard| !guard.matches()) {
+        if let Ok(mut st) = state.lock() {
+            st.injection_failed = true;
+            st.guard_failed = true;
         }
-        Err(e) => {
-            // Keep the transaction alive: the waiter restores the clipboard
-            // after the short failed-injection timeout.
-            if let Ok(mut st) = state.lock() {
-                st.injection_failed = true;
+        info!("[reliable-paste] paste target moved before chord; keeping transcript");
+        attempt = ReliablePasteAttempt::Diverted;
+    } else {
+        match send_chord(enigo, paste_method) {
+            Ok(()) => {
+                info!("[reliable-paste] paste chord sent ({paste_method:?})");
             }
-            error!("[reliable-paste] failed to send paste chord: {e}");
+            Err(e) => {
+                // Keep the transaction alive: the waiter restores the clipboard
+                // after the short failed-injection timeout.
+                if let Ok(mut st) = state.lock() {
+                    st.injection_failed = true;
+                }
+                error!("[reliable-paste] failed to send paste chord: {e}");
+                attempt = ReliablePasteAttempt::InjectionFailed;
+            }
         }
     }
 
@@ -326,11 +372,12 @@ pub(super) fn run(
         preserve_transcript: clipboard_handling == ClipboardHandling::CopyToClipboard,
         transcript: text.to_string(),
         settled: false,
+        guard,
     }));
     if let Ok(mut slot) = PENDING.lock() {
         *slot = Some(pending.clone());
     }
     spawn_waiter(pending, app_handle.clone());
 
-    Ok(())
+    Ok(ReliablePasteStart::Complete(attempt))
 }

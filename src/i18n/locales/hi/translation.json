@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "भरोसेमंद पेस्ट (Beta)",
-        "description": "क्लिपबोर्ड को तय देरी के बाद नहीं, बल्कि टारगेट ऐप असल में ट्रांसक्रिप्शन पढ़ लेने के बाद ही वापस लाएं. यह सिस्टम पर लोड होने के दौरान पुराना क्लिपबोर्ड कॉन्टेंट पेस्ट होने की समस्या ठीक करने के लिए है. इसके लिए क्लिपबोर्ड वाला पेस्ट तरीका ज़रूरी है; सिर्फ़ macOS और Windows पर."
+        "description": "क्लिपबोर्ड को तय देरी के बाद नहीं, बल्कि टारगेट ऐप असल में ट्रांसक्रिप्शन पढ़ लेने के बाद ही वापस लाएं. यह सिस्टम पर लोड होने के दौरान पुराना क्लिपबोर्ड कॉन्टेंट पेस्ट होने की समस्या ठीक करने के लिए है. इसके लिए क्लिपबोर्ड वाला पेस्ट तरीका ज़रूरी है; सिर्फ़ macOS और Windows पर. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "अतिरिक्त रिकॉर्डिंग बफ़र",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "पोस्ट प्रोसेस के बिना ट्रांसक्राइब किया गया",
     "filePostProcessFailed": "पोस्ट प्रोसेस पूरा नहीं हुआ, इसलिए ट्रांसक्रिप्ट जैसा था वैसा ही सहेजा गया।",
     "fileTranscriptionFailedTitle": "फ़ाइल का ट्रांसक्रिप्शन नहीं हो सका",
-    "transcriptionFailedTitle": "ट्रांसक्रिप्शन नहीं हो सका"
+    "transcriptionFailedTitle": "ट्रांसक्रिप्शन नहीं हो सका",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} त्रुटि",
@@ -1184,7 +1186,9 @@
     "stopRecording": "रिकॉर्डिंग समाप्त करें",
     "stopFailed": "रिकॉर्डिंग समाप्त नहीं हो सकी। फिर कोशिश करने के लिए माइक्रोफ़ोन पर क्लिक करें।",
     "refineOn": "यह डिक्टेशन सुधारा जाएगा · छोड़ने के लिए क्लिक करें",
-    "refineOff": "यह डिक्टेशन नहीं सुधारा जाएगा · सुधारने के लिए क्लिक करें"
+    "refineOff": "यह डिक्टेशन नहीं सुधारा जाएगा · सुधारने के लिए क्लिक करें",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} शायद 1 शॉर्टकट को ब्लॉक कर रहा है",

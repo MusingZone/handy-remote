@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Megbízható beillesztés (béta)",
-        "description": "A vágólapot fix késleltetés helyett csak azután állítja vissza, hogy a célalkalmazás ténylegesen beolvasta az átiratot. Célja, hogy rendszerterhelés alatt ne a régi vágólap-tartalom illesztődjön be. Vágólapos beillesztési módot igényel; csak macOS-en és Windowson."
+        "description": "A vágólapot fix késleltetés helyett csak azután állítja vissza, hogy a célalkalmazás ténylegesen beolvasta az átiratot. Célja, hogy rendszerterhelés alatt ne a régi vágólap-tartalom illesztődjön be. Vágólapos beillesztési módot igényel; csak macOS-en és Windowson. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Extra felvételi puffer",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Átírva utófeldolgozás nélkül",
     "filePostProcessFailed": "Az utófeldolgozás nem fejeződött be, ezért az eredeti átirat lett mentve.",
     "fileTranscriptionFailedTitle": "A fájl átírása sikertelen",
-    "transcriptionFailedTitle": "Az átírás sikertelen"
+    "transcriptionFailedTitle": "Az átírás sikertelen",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} hiba",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Felvétel befejezése",
     "stopFailed": "Nem sikerült befejezni a felvételt. Az újrapróbálkozáshoz kattintson a mikrofonra.",
     "refineOn": "Polishing this dictation · click to skip",
-    "refineOff": "Not polishing this dictation · click to polish"
+    "refineOff": "Not polishing this dictation · click to polish",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 1 billentyűparancsot blokkolhat",

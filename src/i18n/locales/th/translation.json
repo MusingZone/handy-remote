@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "การวางที่เชื่อถือได้ (Beta)",
-        "description": "จะคืนค่าคลิปบอร์ดก็ต่อเมื่อแอปปลายทางอ่านข้อความที่ถอดได้เรียบร้อยแล้ว แทนการรอตามเวลาที่กำหนด ช่วยแก้ปัญหาข้อมูลเดิมในคลิปบอร์ดถูกวางแทนข้อความที่ถอดได้เมื่อเครื่องทำงานหนัก ต้องใช้วิธีวางผ่านคลิปบอร์ด และรองรับเฉพาะ macOS และ Windows เท่านั้น"
+        "description": "จะคืนค่าคลิปบอร์ดก็ต่อเมื่อแอปปลายทางอ่านข้อความที่ถอดได้เรียบร้อยแล้ว แทนการรอตามเวลาที่กำหนด ช่วยแก้ปัญหาข้อมูลเดิมในคลิปบอร์ดถูกวางแทนข้อความที่ถอดได้เมื่อเครื่องทำงานหนัก ต้องใช้วิธีวางผ่านคลิปบอร์ด และรองรับเฉพาะ macOS และ Windows เท่านั้น On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "บัฟเฟอร์บันทึกเสียงเพิ่มเติม",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "ถอดเสียงโดยไม่มีการปรับแต่งข้อความ",
     "filePostProcessFailed": "การปรับแต่งข้อความไม่เสร็จสมบูรณ์ จึงบันทึกข้อความที่ถอดได้ตามเดิม",
     "fileTranscriptionFailedTitle": "ถอดเสียงไฟล์ไม่สำเร็จ",
-    "transcriptionFailedTitle": "ถอดเสียงไม่สำเร็จ"
+    "transcriptionFailedTitle": "ถอดเสียงไม่สำเร็จ",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "ข้อผิดพลาด {{n}} รายการ",
@@ -1184,7 +1186,9 @@
     "stopRecording": "สิ้นสุดการบันทึก",
     "stopFailed": "ไม่สามารถสิ้นสุดการบันทึกได้ คลิกไมโครโฟนเพื่อลองอีกครั้ง",
     "refineOn": "Polishing this dictation · click to skip",
-    "refineOff": "Not polishing this dictation · click to polish"
+    "refineOff": "Not polishing this dictation · click to polish",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} อาจกำลังบล็อกปุ่มลัด 1 รายการ",

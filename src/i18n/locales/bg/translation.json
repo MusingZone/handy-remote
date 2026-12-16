@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Надеждно поставяне (Beta)",
-        "description": "Възстановява клипборда само след като целевото приложение действително прочете транскрипцията, вместо след фиксирано забавяне. Предназначено да отстрани поставянето на старото съдържание на клипборда при натоварване на системата. Изисква начин на поставяне през клипборда; само за macOS и Windows."
+        "description": "Възстановява клипборда само след като целевото приложение действително прочете транскрипцията, вместо след фиксирано забавяне. Предназначено да отстрани поставянето на старото съдържание на клипборда при натоварване на системата. Изисква начин на поставяне през клипборда; само за macOS и Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Допълнителен буфер на записа",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Транскрибирано без постобработка",
     "filePostProcessFailed": "Постобработката не завърши, затова транскрипцията беше запазена без промени.",
     "fileTranscriptionFailedTitle": "Неуспешна транскрипция на файла",
-    "transcriptionFailedTitle": "Неуспешна транскрипция"
+    "transcriptionFailedTitle": "Неуспешна транскрипция",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} грешка",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Край на записа",
     "stopFailed": "Записът не може да бъде завършен. Щракнете върху микрофона за нов опит.",
     "refineOn": "Тази диктовка ще бъде изгладена · щракнете, за да пропуснете",
-    "refineOff": "Тази диктовка няма да бъде изгладена · щракнете, за да я изгладите"
+    "refineOff": "Тази диктовка няма да бъде изгладена · щракнете, за да я изгладите",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} може да блокира 1 бърз клавиш",

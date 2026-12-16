@@ -23,6 +23,7 @@ type OverlayState =
   | "streaming"
   | "transcribing"
   | "processing"
+  | "deferred"
   | "notice"
   | "live_notice";
 
@@ -83,6 +84,7 @@ const RecordingOverlay: React.FC = () => {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout>>();
   const [stopPending, setStopPending] = useState(false);
   const [stopFailed, setStopFailed] = useState(false);
+  const [deferredPending, setDeferredPending] = useState(false);
   const stopRequestRef = useRef<object | null>(null);
   // Bumped on each new streaming session so the Live card remounts fresh (replays
   // the pop-in, and never animates in from the previous panel's open size).
@@ -571,6 +573,67 @@ const RecordingOverlay: React.FC = () => {
   const dismissNotice = shownNotice
     ? () => commands.dismissOverlayNotice()
     : undefined;
+
+  if (state === "deferred") {
+    const dismiss = async (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      await commands.dismissPendingTranscript();
+    };
+    const insert = async (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      if (deferredPending) return;
+      setDeferredPending(true);
+      try {
+        const result = await commands.insertPendingTranscript();
+        if (result.status === "error") {
+          console.error(
+            "Failed to insert deferred transcription:",
+            result.error,
+          );
+        }
+      } finally {
+        setDeferredPending(false);
+      }
+    };
+    return (
+      <div
+        dir={direction}
+        className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
+      >
+        <div className="scard compact sdeferred">
+          <div className="sdeferred-copy">
+            <button
+              type="button"
+              className="sdeferred-insert"
+              disabled={deferredPending}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={insert}
+            >
+              {t("overlay.insertAtOriginal")}
+            </button>
+            <span>{t("overlay.textCopied")}</span>
+          </div>
+          <button
+            type="button"
+            className="sdeferred-close"
+            aria-label={t("secureInput.dismiss")}
+            title={t("secureInput.dismiss")}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={dismiss}
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="M4 4 L12 12 M12 4 L4 12"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   // ---- Live overlay: a pill that sculpts open into a panel ----
   const liveNotice = state === "live_notice" ? shownNotice : null;

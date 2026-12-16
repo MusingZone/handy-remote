@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "안정적인 붙여넣기 (Beta)",
-        "description": "고정된 지연 시간이 아니라 대상 앱이 실제로 전사된 텍스트를 읽은 뒤에만 클립보드를 복원합니다. 시스템 부하가 높을 때 이전 클립보드 내용이 붙여넣어지는 문제를 해결하기 위한 옵션입니다. 클립보드를 사용하는 붙여넣기 방법이 필요하며 macOS와 Windows에서만 지원됩니다."
+        "description": "고정된 지연 시간이 아니라 대상 앱이 실제로 전사된 텍스트를 읽은 뒤에만 클립보드를 복원합니다. 시스템 부하가 높을 때 이전 클립보드 내용이 붙여넣어지는 문제를 해결하기 위한 옵션입니다. 클립보드를 사용하는 붙여넣기 방법이 필요하며 macOS와 Windows에서만 지원됩니다. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "추가 녹음 버퍼",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "후처리 없이 받아씀",
     "filePostProcessFailed": "후처리가 완료되지 않아 받아쓰기 결과를 그대로 저장했습니다.",
     "fileTranscriptionFailedTitle": "파일 음성 인식 실패",
-    "transcriptionFailedTitle": "음성 인식 실패"
+    "transcriptionFailedTitle": "음성 인식 실패",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "오류 {{n}}개",
@@ -1184,7 +1186,9 @@
     "stopRecording": "녹음 종료",
     "stopFailed": "녹음을 종료하지 못했습니다. 마이크를 클릭하여 다시 시도하세요.",
     "refineOn": "이번 받아쓰기를 다듬습니다 · 클릭하여 건너뛰기",
-    "refineOff": "이번 받아쓰기는 다듬지 않습니다 · 클릭하여 다듬기"
+    "refineOff": "이번 받아쓰기는 다듬지 않습니다 · 클릭하여 다듬기",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}}이(가) 단축키 1개를 차단하고 있을 수 있습니다",

@@ -737,6 +737,17 @@ async stopRecording() : Promise<Result<null, string>> {
         throw e;
     }
 },
+async insertPendingTranscript() : Promise<Result<null, string>> {
+    try {
+        return { status: "ok", data: await TAURI_INVOKE("insert_pending_transcript") };
+    } catch (e) {
+        if (typeof e === "string") return { status: "error", error: e };
+        throw e;
+    }
+},
+async dismissPendingTranscript() : Promise<void> {
+    await TAURI_INVOKE("dismiss_pending_transcript");
+},
 /**
  * Fork: the overlay's refine switch, for the dictation in progress only.
  */
@@ -1602,7 +1613,7 @@ detail: string | null }
 /**
  * The frontend maps each code to its text in `src/lib/notices.ts`.
  */
-export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "PasteBlockedElevated" | "NoMicrophone" | "MicrophoneSilent" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "NoModelSelected" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed"
+export type NoticeCode = "TranscriptionFailed" | "PasteFailed" | "PasteBlockedElevated" | "PasteTargetUnavailable" | "NoMicrophone" | "MicrophoneSilent" | "MicPermissionDenied" | "RecordingFailed" | "ModelLoadFailed" | "NoModelSelected" | "PostProcessFailed" | "FileTranscriptionFailed" | "FilePostProcessFailed"
 export type NoticeLevel = 
 /**
  * Nothing came out, or Handy can't do its job.
@@ -1875,6 +1886,10 @@ export type TranscriptionOutcome =
  * The microphone sent only digital silence (e.g. muted).
  */
 "silent" | 
+/**
+ * Transcription completed and is retained for deferred insertion.
+ */
+"deferred" |
 /**
  * Transcribing or pasting failed.
  */

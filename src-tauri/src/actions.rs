@@ -38,8 +38,49 @@ pub enum TranscriptionOutcome {
     Empty,
     /// The microphone sent only digital silence (e.g. muted).
     Silent,
+    /// Transcription completed and is retained for deferred insertion.
+    Deferred,
     /// Transcribing or pasting failed.
     Failed,
+}
+
+fn owns_ui(session: u64) -> bool {
+    session_owns_ui(RECORDING_SESSION.load(Ordering::SeqCst), session)
+}
+
+fn session_owns_ui(current: u64, owner: u64) -> bool {
+    current == owner
+}
+
+fn outcome_for_paste(outcome: utils::PasteOutcome) -> TranscriptionOutcome {
+    match outcome {
+        utils::PasteOutcome::Pasted => TranscriptionOutcome::Typed,
+        utils::PasteOutcome::Diverted => TranscriptionOutcome::Deferred,
+        utils::PasteOutcome::Blocked | utils::PasteOutcome::Unconfirmed => {
+            TranscriptionOutcome::Failed
+        }
+    }
+}
+
+fn hide_session_ui(app: &AppHandle, session: u64) {
+    if owns_ui(session) {
+        utils::hide_recording_overlay(app);
+        set_tray_state(app, TrayIconState::Idle);
+    }
+}
+
+fn retain_failed_transcript(app: &AppHandle, recording_session: u64, text: &str) {
+    match crate::paste_target::retain_transcript(app, recording_session, text) {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(
+                "Transcript for session {recording_session} remains in history; the clipboard changed"
+            );
+        }
+        Err(error) => {
+            error!("Failed to preserve undelivered transcript on clipboard: {error}");
+        }
+    }
 }
 
 /// Emitted when a dictation finishes (not on cancel); onboarding uses it to measure speed.
@@ -84,17 +125,23 @@ fn finish_without_text(
     input_silent: bool,
     sample_count: usize,
     stop_time: Instant,
+    recording_session: u64,
 ) {
+    let owns_ui = RECORDING_SESSION.load(Ordering::SeqCst) == recording_session;
     if input_silent {
         warn!("The microphone sent only digital silence; nothing was transcribed");
-        notices::raise(
-            app,
-            Notice::new(NoticeCode::MicrophoneSilent, NoticeSource::Dictation),
-        );
-    } else {
+        let notice = Notice::new(NoticeCode::MicrophoneSilent, NoticeSource::Dictation);
+        if owns_ui {
+            notices::raise(app, notice);
+        } else {
+            notices::raise_without_overlay(app, notice);
+        }
+    } else if owns_ui {
         utils::hide_recording_overlay(app);
     }
-    set_tray_state(app, TrayIconState::Idle);
+    if owns_ui {
+        set_tray_state(app, TrayIconState::Idle);
+    }
     emit_transcription_complete(app, empty_outcome(input_silent), sample_count, stop_time);
 }
 
@@ -559,7 +606,8 @@ impl ShortcutAction for TranscribeAction {
         }
 
         let binding_id = binding_id.to_string();
-        RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
+        let recording_session = RECORDING_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::paste_target::begin_session(app, recording_session);
         let tray_started = Instant::now();
         set_tray_state(app, TrayIconState::Recording);
         let tray_elapsed = tray_started.elapsed();
@@ -603,9 +651,9 @@ impl ShortcutAction for TranscribeAction {
         };
         if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
             if model_supports_streaming {
-                crate::incremental_paste::begin(app, refines);
+                crate::incremental_paste::begin(app, recording_session, refines);
             }
-            tm.start_stream();
+            tm.start_stream(recording_session);
         }
         let plan_elapsed = plan_started.elapsed();
 
@@ -693,7 +741,7 @@ impl ShortcutAction for TranscribeAction {
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
-            tm.cancel_stream();
+            tm.cancel_stream_for(recording_session);
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {
                 notices::raise(
@@ -721,6 +769,9 @@ impl ShortcutAction for TranscribeAction {
 
         let stop_time = Instant::now();
         debug!("TranscribeAction::stop called for binding: {}", binding_id);
+        // Bind every later UI/paste decision to the recording being stopped,
+        // not whichever session happens to be current when transcription ends.
+        let recording_session = RECORDING_SESSION.load(Ordering::SeqCst);
 
         let ah = app.clone();
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
@@ -773,9 +824,8 @@ impl ShortcutAction for TranscribeAction {
 
                 if rm.was_cancelled_since(cancel_generation) {
                     debug!("Transcription operation cancelled after recording stop");
-                    tm.cancel_stream();
-                    utils::hide_recording_overlay(&ah);
-                    set_tray_state(&ah, TrayIconState::Idle);
+                    tm.cancel_stream_for(recording_session);
+                    hide_session_ui(&ah, recording_session);
                     return;
                 }
 
@@ -783,8 +833,8 @@ impl ShortcutAction for TranscribeAction {
                     debug!("Recording produced no audio samples; skipping persistence");
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
-                    tm.cancel_stream();
-                    finish_without_text(&ah, input_silent, 0, stop_time);
+                    tm.cancel_stream_for(recording_session);
+                    finish_without_text(&ah, input_silent, 0, stop_time, recording_session);
                 } else {
                     // Save WAV concurrently with transcription
                     let sample_count = samples.len();
@@ -803,7 +853,7 @@ impl ShortcutAction for TranscribeAction {
                     let transcription_time = Instant::now();
                     let decode_manager = Arc::clone(&tm);
                     let transcription_result = tauri::async_runtime::spawn_blocking(move || {
-                        decode_manager.transcribe_recording(samples)
+                        decode_manager.transcribe_recording(recording_session, samples)
                     })
                     .await
                     .unwrap_or_else(|e| Err(anyhow::anyhow!("Transcription task failed: {e}")));
@@ -834,8 +884,7 @@ impl ShortcutAction for TranscribeAction {
 
                     if rm.was_cancelled_since(cancel_generation) {
                         debug!("Transcription operation cancelled before output handling");
-                        utils::hide_recording_overlay(&ah);
-                        set_tray_state(&ah, TrayIconState::Idle);
+                        hide_session_ui(&ah, recording_session);
                         return;
                     }
 
@@ -850,7 +899,7 @@ impl ShortcutAction for TranscribeAction {
                                 utils::redact_text(&transcription)
                             );
 
-                            if post_process {
+                            if post_process && owns_ui(recording_session) {
                                 if use_streaming_overlay {
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
                                 } else {
@@ -880,30 +929,30 @@ impl ShortcutAction for TranscribeAction {
                             .await
                             else {
                                 debug!("Transcription operation cancelled during output handling");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
+                                hide_session_ui(&ah, recording_session);
                                 return;
                             };
 
                             if rm.was_cancelled_since(cancel_generation) {
                                 debug!("Transcription operation cancelled before paste");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
+                                hide_session_ui(&ah, recording_session);
                                 return;
                             }
 
-                            // Save to history if WAV was saved
-                            if wav_saved {
-                                if let Err(err) = hm.save_entry(
-                                    file_name,
-                                    transcription,
-                                    post_process,
-                                    processed.post_processed_text.clone(),
-                                    processed.post_process_prompt.clone(),
-                                    language,
-                                ) {
-                                    error!("Failed to save history entry: {}", err);
-                                }
+                            // Text history is independent from audio persistence. A
+                            // disk/WAV failure must not make the transcript
+                            // recoverable only through the clipboard.
+                            let history_file_name =
+                                if wav_saved { file_name } else { String::new() };
+                            if let Err(err) = hm.save_entry(
+                                history_file_name,
+                                transcription,
+                                post_process,
+                                processed.post_processed_text.clone(),
+                                processed.post_process_prompt.clone(),
+                                language,
+                            ) {
+                                error!("Failed to save history entry: {}", err);
                             }
 
                             // The user's hook only changes what gets pasted;
@@ -915,21 +964,24 @@ impl ShortcutAction for TranscribeAction {
                             .await
                             else {
                                 debug!("Transcription operation cancelled during hook");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
+                                hide_session_ui(&ah, recording_session);
                                 return;
                             };
 
                             if final_text.is_empty() {
-                                finish_without_text(&ah, input_silent, sample_count, stop_time);
+                                finish_without_text(
+                                    &ah,
+                                    input_silent,
+                                    sample_count,
+                                    stop_time,
+                                    recording_session,
+                                );
                             } else {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let post_process_failed = processed.post_process_failed;
                                 let rm_for_paste = Arc::clone(&rm);
-                                // Taken before the paste thread exists, and so
-                                // before the next session can start.
-                                let session = RECORDING_SESSION.load(Ordering::SeqCst);
+                                let final_text_for_failure = final_text.clone();
                                 // Off the main thread: paste sleeps between steps, and a
                                 // paste into Handy's own windows needs the main thread free.
                                 std::thread::Builder::new()
@@ -939,22 +991,109 @@ impl ShortcutAction for TranscribeAction {
                                             debug!(
                                                 "Transcription operation cancelled before paste"
                                             );
-                                            utils::hide_recording_overlay(&ah_clone);
-                                            set_tray_state(&ah_clone, TrayIconState::Idle);
+                                            hide_session_ui(&ah_clone, recording_session);
                                             return;
                                         }
 
                                         // A new session may have taken over the
                                         // UI while this paste ran.
-                                        let owns_ui =
-                                            || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-                                        let finished = crate::incremental_paste::finish(final_text);
-                                        let pasted = if finished.remaining.is_empty() {
-                                            Ok(utils::PasteOutcome::Pasted)
-                                        } else {
-                                            utils::paste(finished.remaining, ah_clone.clone())
+                                        let owns_ui = || {
+                                            RECORDING_SESSION.load(Ordering::SeqCst)
+                                                == recording_session
                                         };
-                                        let (outcome, notice) = match pasted {
+                                        let finished =
+                                            crate::incremental_paste::finish(
+                                                recording_session,
+                                                final_text.clone(),
+                                            );
+                                        let paste_settings = finished.paste_settings;
+                                        let remaining = finished.remaining;
+                                        let pasted = if !finished.automatic_delivery_safe {
+                                            retain_failed_transcript(
+                                                &ah_clone,
+                                                recording_session,
+                                                &final_text,
+                                            );
+                                            Ok(utils::PasteOutcome::Unconfirmed)
+                                        } else if remaining.is_empty() {
+                                            match paste_settings {
+                                                Some(settings) => utils::finish_stream_for_session(
+                                                    ah_clone.clone(),
+                                                    recording_session,
+                                                    settings,
+                                                ),
+                                                None => Ok(utils::PasteOutcome::Pasted),
+                                            }
+                                        } else if !crate::paste_target::current_session_matches(
+                                            recording_session,
+                                        ) {
+                                            if let Err(error) = crate::paste_target::defer(
+                                                &ah_clone,
+                                                recording_session,
+                                                final_text.clone(),
+                                                remaining,
+                                            ) {
+                                                error!("Failed to retain deferred paste: {error}");
+                                                let notice = Notice::new(
+                                                    NoticeCode::PasteFailed,
+                                                    NoticeSource::Dictation,
+                                                );
+                                                if owns_ui() {
+                                                    notices::raise(&ah_clone, notice);
+                                                } else {
+                                                    notices::raise_without_overlay(
+                                                        &ah_clone,
+                                                        notice,
+                                                    );
+                                                }
+                                            }
+                                            Ok(utils::PasteOutcome::Diverted)
+                                        } else {
+                                            let paste_result = match paste_settings {
+                                                Some(settings) => {
+                                                    utils::paste_for_session_with_settings(
+                                                        remaining.clone(),
+                                                        ah_clone.clone(),
+                                                        recording_session,
+                                                        settings,
+                                                    )
+                                                }
+                                                None => utils::paste_for_session(
+                                                    remaining.clone(),
+                                                    ah_clone.clone(),
+                                                    recording_session,
+                                                ),
+                                            };
+                                            match paste_result {
+                                                Ok(utils::PasteOutcome::Diverted) => {
+                                                    if let Err(error) = crate::paste_target::defer(
+                                                        &ah_clone,
+                                                        recording_session,
+                                                        final_text.clone(),
+                                                        remaining,
+                                                    ) {
+                                                        error!(
+                                                            "Failed to retain deferred paste: {error}"
+                                                        );
+                                                        let notice = Notice::new(
+                                                            NoticeCode::PasteFailed,
+                                                            NoticeSource::Dictation,
+                                                        );
+                                                        if owns_ui() {
+                                                            notices::raise(&ah_clone, notice);
+                                                        } else {
+                                                            notices::raise_without_overlay(
+                                                                &ah_clone,
+                                                                notice,
+                                                            );
+                                                        }
+                                                    }
+                                                    Ok(utils::PasteOutcome::Diverted)
+                                                }
+                                                other => other,
+                                            }
+                                        };
+                                        let (outcome, notice, diverted) = match pasted {
                                             Ok(utils::PasteOutcome::Pasted) => {
                                                 debug!(
                                                     "Text pasted successfully in {:?}",
@@ -980,37 +1119,65 @@ impl ShortcutAction for TranscribeAction {
                                                         )
                                                     })
                                                 };
-                                                (TranscriptionOutcome::Typed, notice)
+                                                (TranscriptionOutcome::Typed, notice, false)
                                             }
-                                            Ok(utils::PasteOutcome::Blocked) => (
-                                                TranscriptionOutcome::Failed,
-                                                Some(Notice::new(
-                                                    NoticeCode::PasteBlockedElevated,
-                                                    NoticeSource::Dictation,
-                                                )),
-                                            ),
-                                            Err(e) => {
-                                                error!("Failed to paste transcription: {}", e);
+                                            Ok(utils::PasteOutcome::Blocked) => {
+                                                retain_failed_transcript(
+                                                    &ah_clone,
+                                                    recording_session,
+                                                    &final_text,
+                                                );
+                                                (
+                                                    TranscriptionOutcome::Failed,
+                                                    Some(Notice::new(
+                                                        NoticeCode::PasteBlockedElevated,
+                                                        NoticeSource::Dictation,
+                                                    )),
+                                                    false,
+                                                )
+                                            }
+                                            Ok(utils::PasteOutcome::Diverted) => {
+                                                (outcome_for_paste(utils::PasteOutcome::Diverted), None, true)
+                                            }
+                                            Ok(utils::PasteOutcome::Unconfirmed) => {
                                                 (
                                                     TranscriptionOutcome::Failed,
                                                     Some(Notice::new(
                                                         NoticeCode::PasteFailed,
                                                         NoticeSource::Dictation,
                                                     )),
+                                                    false,
+                                                )
+                                            }
+                                            Err(e) => {
+                                                error!("Failed to paste transcription: {}", e);
+                                                retain_failed_transcript(
+                                                    &ah_clone,
+                                                    recording_session,
+                                                    &final_text,
+                                                );
+                                                (
+                                                    TranscriptionOutcome::Failed,
+                                                    Some(Notice::new(
+                                                        NoticeCode::PasteFailed,
+                                                        NoticeSource::Dictation,
+                                                    )),
+                                                    false,
                                                 )
                                             }
                                         };
-                                        match (owns_ui(), notice) {
-                                            (true, Some(notice)) => {
+                                        match (owns_ui(), notice, diverted) {
+                                            (true, Some(notice), _) => {
                                                 notices::raise(&ah_clone, notice)
                                             }
-                                            (true, None) => {
+                                            (true, None, false) => {
                                                 utils::hide_recording_overlay(&ah_clone)
                                             }
-                                            (false, Some(notice)) => {
+                                            (true, None, true) => {}
+                                            (false, Some(notice), _) => {
                                                 notices::raise_without_overlay(&ah_clone, notice)
                                             }
-                                            (false, None) => {}
+                                            (false, None, _) => {}
                                         }
                                         if owns_ui() {
                                             set_tray_state(&ah_clone, TrayIconState::Idle);
@@ -1025,8 +1192,23 @@ impl ShortcutAction for TranscribeAction {
                                     .map(|_| ())
                                     .unwrap_or_else(|e| {
                                         error!("Failed to start the paste thread: {:?}", e);
-                                        utils::hide_recording_overlay(&ah);
-                                        set_tray_state(&ah, TrayIconState::Idle);
+                                        retain_failed_transcript(
+                                            &ah,
+                                            recording_session,
+                                            &final_text_for_failure,
+                                        );
+                                        let notice = Notice::new(
+                                            NoticeCode::PasteFailed,
+                                            NoticeSource::Dictation,
+                                        );
+                                        if owns_ui(recording_session) {
+                                            notices::raise(&ah, notice);
+                                        } else {
+                                            notices::raise_without_overlay(&ah, notice);
+                                        }
+                                        if owns_ui(recording_session) {
+                                            set_tray_state(&ah, TrayIconState::Idle);
+                                        }
                                         emit_transcription_complete(
                                             &ah,
                                             TranscriptionOutcome::Failed,
@@ -1041,20 +1223,21 @@ impl ShortcutAction for TranscribeAction {
                                 debug!(
                                     "Transcription operation cancelled after transcription error"
                                 );
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
+                                hide_session_ui(&ah, recording_session);
                                 return;
                             }
 
                             error!("Transcription failed: {}", err);
-                            notices::raise(
-                                &ah,
-                                Notice::new(
-                                    NoticeCode::TranscriptionFailed,
-                                    NoticeSource::Dictation,
-                                )
-                                .with_detail(err.to_string()),
-                            );
+                            let notice = Notice::new(
+                                NoticeCode::TranscriptionFailed,
+                                NoticeSource::Dictation,
+                            )
+                            .with_detail(err.to_string());
+                            if owns_ui(recording_session) {
+                                notices::raise(&ah, notice);
+                            } else {
+                                notices::raise_without_overlay(&ah, notice);
+                            }
                             // Save entry with empty text so user can retry
                             if wav_saved {
                                 if let Err(save_err) = hm.save_entry(
@@ -1068,7 +1251,9 @@ impl ShortcutAction for TranscribeAction {
                                     error!("Failed to save failed history entry: {}", save_err);
                                 }
                             }
-                            set_tray_state(&ah, TrayIconState::Idle);
+                            if owns_ui(recording_session) {
+                                set_tray_state(&ah, TrayIconState::Idle);
+                            }
                             emit_transcription_complete(
                                 &ah,
                                 TranscriptionOutcome::Failed,
@@ -1081,9 +1266,8 @@ impl ShortcutAction for TranscribeAction {
             } else {
                 debug!("No samples retrieved from recording stop");
                 // Tear down any streaming worker so its channel doesn't leak.
-                tm.cancel_stream();
-                utils::hide_recording_overlay(&ah);
-                set_tray_state(&ah, TrayIconState::Idle);
+                tm.cancel_stream_for(recording_session);
+                hide_session_ui(&ah, recording_session);
                 if !rm.was_cancelled_since(cancel_generation) {
                     emit_transcription_complete(&ah, TranscriptionOutcome::Empty, 0, stop_time);
                 }
@@ -1161,8 +1345,9 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 mod tests {
     use super::{
         complete_unless_cancelled, is_blank_transcription, non_blank_post_processed_text,
-        post_process_transcription, should_use_streaming_overlay, strip_invisible_chars,
-        strip_think_block, PostProcessOutcome,
+        outcome_for_paste, post_process_transcription, session_owns_ui,
+        should_use_streaming_overlay, strip_invisible_chars, strip_think_block, PostProcessOutcome,
+        TranscriptionOutcome,
     };
     use crate::settings::{get_default_settings, AppSettings, OverlayStyle};
     use std::future;
@@ -1228,6 +1413,28 @@ mod tests {
             run_post_process(&settings, "hello"),
             PostProcessOutcome::Failed
         );
+    }
+
+    #[test]
+    fn deferred_paste_is_successful_outcome_not_failure() {
+        assert_eq!(
+            outcome_for_paste(crate::clipboard::PasteOutcome::Diverted),
+            TranscriptionOutcome::Deferred
+        );
+        assert_ne!(
+            outcome_for_paste(crate::clipboard::PasteOutcome::Diverted),
+            TranscriptionOutcome::Failed
+        );
+        assert_eq!(
+            outcome_for_paste(crate::clipboard::PasteOutcome::Unconfirmed),
+            TranscriptionOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn replaced_session_never_owns_old_result_ui() {
+        assert!(session_owns_ui(7, 7));
+        assert!(!session_owns_ui(8, 7));
     }
 
     #[test]

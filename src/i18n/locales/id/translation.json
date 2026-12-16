@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Tempel Lebih Andal (Beta)",
-        "description": "Kembalikan papan klip hanya setelah aplikasi target benar-benar membaca transkripsi, bukan setelah jeda tetap. Ditujukan untuk memperbaiki kasus isi papan klip lama yang tertempel saat sistem sedang terbebani. Memerlukan metode tempel papan klip; hanya macOS dan Windows."
+        "description": "Kembalikan papan klip hanya setelah aplikasi target benar-benar membaca transkripsi, bukan setelah jeda tetap. Ditujukan untuk memperbaiki kasus isi papan klip lama yang tertempel saat sistem sedang terbebani. Memerlukan metode tempel papan klip; hanya macOS dan Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Buffer Perekaman Tambahan",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Ditranskripsi Tanpa Pascaproses",
     "filePostProcessFailed": "Pascaproses tidak selesai, jadi transkrip disimpan apa adanya.",
     "fileTranscriptionFailedTitle": "Transkripsi File Gagal",
-    "transcriptionFailedTitle": "Transkripsi Gagal"
+    "transcriptionFailedTitle": "Transkripsi Gagal",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} kesalahan",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Selesaikan rekaman",
     "stopFailed": "Tidak dapat menyelesaikan rekaman. Klik mikrofon untuk mencoba lagi.",
     "refineOn": "Dikte ini akan dirapikan · klik untuk melewati",
-    "refineOff": "Dikte ini tidak dirapikan · klik untuk merapikan"
+    "refineOff": "Dikte ini tidak dirapikan · klik untuk merapikan",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} mungkin memblokir 1 pintasan",

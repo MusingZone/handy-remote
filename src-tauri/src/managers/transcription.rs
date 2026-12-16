@@ -135,6 +135,7 @@ pub struct StreamRouter {
 
 /// One streaming worker's command channel.
 struct Route {
+    recording_session: u64,
     tx: mpsc::Sender<StreamCmd>,
     /// Set by `cancel_stream`, so the worker drops audio still queued ahead
     /// of the `Cancel` instead of decoding it.
@@ -152,10 +153,11 @@ impl StreamRouter {
     /// Open a fresh command channel for a new streaming session, returning the
     /// receiver the worker should drain and its cancel flag. Caller must
     /// ensure no prior channel is still open.
-    fn open(&self) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
+    fn open(&self, recording_session: u64) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
         let (tx, rx) = mpsc::channel::<StreamCmd>();
         let cancelled = Arc::new(AtomicBool::new(false));
         *self.route.lock().unwrap() = Some(Route {
+            recording_session,
             tx,
             cancelled: Arc::clone(&cancelled),
         });
@@ -165,7 +167,19 @@ impl StreamRouter {
 
     /// Take the route out (closing the channel to new feeds), so the caller
     /// can send the final `Finalize`/`Cancel` command.
-    fn take(&self) -> Option<Route> {
+    fn take(&self, recording_session: u64) -> Option<Route> {
+        let mut route = self.route.lock().unwrap();
+        if route
+            .as_ref()
+            .is_none_or(|route| route.recording_session != recording_session)
+        {
+            return None;
+        }
+        self.open.store(false, Ordering::Relaxed);
+        route.take()
+    }
+
+    fn take_any(&self) -> Option<Route> {
         self.open.store(false, Ordering::Relaxed);
         self.route.lock().unwrap().take()
     }
@@ -225,12 +239,20 @@ struct StreamWorkerGuard {
     worker_id: u64,
     active_stream_worker: Arc<AtomicU64>,
     stream_active: Arc<AtomicBool>,
+    recording_session: u64,
+    active_stream_session: Arc<AtomicU64>,
 }
 
 impl Drop for StreamWorkerGuard {
     fn drop(&mut self) {
         if self.active_stream_worker.load(Ordering::Acquire) == self.worker_id {
             self.stream_active.store(false, Ordering::Release);
+            let _ = self.active_stream_session.compare_exchange(
+                self.recording_session,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         let _ = self.active_stream_worker.compare_exchange(
             self.worker_id,
@@ -272,6 +294,8 @@ pub struct TranscriptionManager {
     /// yet. This prevents a second worker from starting after finalize/cancel
     /// closes the router but before the first worker has fully exited.
     active_stream_worker: Arc<AtomicU64>,
+    /// Recording session owned by the active stream worker.
+    active_stream_session: Arc<AtomicU64>,
     /// True while a background job is queued or running. It holds the model,
     /// so one transcript is never written by two models.
     job_active: Arc<AtomicBool>,
@@ -297,6 +321,7 @@ impl TranscriptionManager {
             stream_active: Arc::new(AtomicBool::new(false)),
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
+            active_stream_session: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
         };
@@ -823,7 +848,7 @@ impl TranscriptionManager {
     /// worker idles until finalize/cancel and reports `None` so the caller
     /// falls back to batch transcription. Frames sent before the decode begins
     /// queue on the channel and are not lost.
-    pub fn start_stream(&self) {
+    pub fn start_stream(&self, recording_session: u64) {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
             return;
@@ -837,11 +862,15 @@ impl TranscriptionManager {
             warn!("start_stream lost a race with another stream worker");
             return;
         }
-        let (rx, cancelled) = self.router.open();
+        let (rx, cancelled) = self.router.open(recording_session);
+        self.active_stream_session
+            .store(recording_session, Ordering::Release);
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id));
+        thread::spawn(move || {
+            manager.run_stream_worker(rx, cancelled, worker_id, recording_session)
+        });
     }
 
     fn run_stream_worker(
@@ -849,11 +878,14 @@ impl TranscriptionManager {
         rx: mpsc::Receiver<StreamCmd>,
         cancelled: Arc<AtomicBool>,
         worker_id: u64,
+        recording_session: u64,
     ) {
         let _worker = StreamWorkerGuard {
             worker_id,
             active_stream_worker: Arc::clone(&self.active_stream_worker),
             stream_active: Arc::clone(&self.stream_active),
+            recording_session,
+            active_stream_session: Arc::clone(&self.active_stream_session),
         };
 
         // Wait for any in-progress model load to finish (start_stream races the
@@ -894,7 +926,8 @@ impl TranscriptionManager {
             ModelTraits::of(&info),
             get_settings(&self.app_handle).long_form_chunking,
         );
-        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
+        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id, recording_session)
+        else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
             drain_until_finalize(rx);
@@ -934,8 +967,12 @@ impl TranscriptionManager {
     /// cancelled. There is no timeout here: waiting behind a model load is a
     /// queue position, not a failure (#1841), and the engine bounds the
     /// finalize itself by the audio it still has to decode.
-    fn finalize_live(&self, recorded_samples: usize) -> Result<Option<RunOutcome>> {
-        let Some(route) = self.router.take() else {
+    fn finalize_live(
+        &self,
+        recording_session: u64,
+        recorded_samples: usize,
+    ) -> Result<Option<RunOutcome>> {
+        let Some(route) = self.router.take(recording_session) else {
             return Ok(None);
         };
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -957,11 +994,22 @@ impl TranscriptionManager {
     /// chunk already decoding finishes; audio queued behind it is dropped.
     pub fn cancel_stream(&self) {
         crate::incremental_paste::abort();
-        if let Some(route) = self.router.take() {
+        if let Some(route) = self.router.take_any() {
             route.cancelled.store(true, Ordering::Release);
             let _ = route.tx.send(StreamCmd::Cancel);
         }
         self.stream_active.store(false, Ordering::Release);
+    }
+
+    /// Cancels only the stream created by `recording_session`; a late result
+    /// from an older take cannot tear down a newer stream.
+    pub fn cancel_stream_for(&self, recording_session: u64) {
+        crate::incremental_paste::abort_for(recording_session);
+        if let Some(route) = self.router.take(recording_session) {
+            route.cancelled.store(true, Ordering::Release);
+            let _ = route.tx.send(StreamCmd::Cancel);
+            self.stream_active.store(false, Ordering::Release);
+        }
     }
 
     /// Stop the transcription in progress (a batch run or stream finalize),
@@ -989,9 +1037,13 @@ impl TranscriptionManager {
 
     /// Transcribe a finished recording: what its live decode produced, or a
     /// batch run of the whole recording when there is no live result.
-    pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
+    pub fn transcribe_recording(
+        &self,
+        recording_session: u64,
+        samples: Vec<f32>,
+    ) -> Result<Transcription> {
         let started = Instant::now();
-        let live = self.finalize_live(samples.len())?;
+        let live = self.finalize_live(recording_session, samples.len())?;
         self.complete(started, samples, live)
     }
 
@@ -2055,6 +2107,17 @@ pub fn get_available_accelerators(tm: &TranscriptionManager) -> AvailableAcceler
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_route_cannot_be_consumed_by_another_recording_session() {
+        let router = StreamRouter::new();
+        let (_rx, _cancelled) = router.open(7);
+
+        assert!(router.take(8).is_none());
+        assert!(router.is_open());
+        assert_eq!(router.take(7).map(|route| route.recording_session), Some(7));
+        assert!(!router.is_open());
+    }
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()

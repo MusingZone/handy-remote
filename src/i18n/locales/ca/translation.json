@@ -898,7 +898,7 @@
       },
       "reliablePaste": {
         "title": "Enganxament fiable (beta)",
-        "description": "Restaura el porta-retalls només quan l'aplicació de destinació ha llegit la transcripció, en lloc de fer-ho després d'un retard fix. Pensat per evitar que s'enganxi el contingut antic del porta-retalls quan el sistema està carregat. Requereix un mètode d'enganxament amb el porta-retalls; només al macOS i al Windows."
+        "description": "Restaura el porta-retalls només quan l'aplicació de destinació ha llegit la transcripció, en lloc de fer-ho després d'un retard fix. Pensat per evitar que s'enganxi el contingut antic del porta-retalls quan el sistema està carregat. Requereix un mètode d'enganxament amb el porta-retalls; només al macOS i al Windows. On Windows this protection is always enabled."
       },
       "recordingBuffer": {
         "title": "Marge addicional d'enregistrament",
@@ -1153,7 +1153,9 @@
     "filePostProcessFailedTitle": "Transcrit sense postprocessament",
     "filePostProcessFailed": "El postprocessament no ha acabat, així que la transcripció s'ha desat tal qual.",
     "fileTranscriptionFailedTitle": "La transcripció del fitxer ha fallat",
-    "transcriptionFailedTitle": "La transcripció ha fallat"
+    "transcriptionFailedTitle": "La transcripció ha fallat",
+    "pasteTargetUnavailableTitle": "Original Input Unavailable",
+    "pasteTargetUnavailable": "The original input could not be restored. The text is in History and remains on the clipboard unless you copied something else."
   },
   "notices": {
     "errorOne": "{{n}} error",
@@ -1184,7 +1186,9 @@
     "stopRecording": "Finalitza la gravació",
     "stopFailed": "No s'ha pogut finalitzar la gravació. Feu clic al micròfon per tornar-ho a provar.",
     "refineOn": "Aquest dictat es polirà · feu clic per ometre'l",
-    "refineOff": "Aquest dictat no es polirà · feu clic per polir-lo"
+    "refineOff": "Aquest dictat no es polirà · feu clic per polir-lo",
+    "insertAtOriginal": "Insert at Original",
+    "textCopied": "Text is copied to the clipboard."
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} pot estar blocant 1 drecera",

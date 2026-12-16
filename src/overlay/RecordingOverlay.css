@@ -181,6 +181,79 @@
   width: var(--ov-work-w);
 }
 
+.scard.compact.sdeferred {
+  position: relative;
+  box-sizing: border-box;
+  width: 332px;
+  min-height: 68px;
+  border-radius: 16px;
+  padding: 9px 34px 8px 12px;
+}
+
+.sdeferred-copy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+}
+
+.sdeferred-copy > span {
+  color: var(--s-muted);
+  font-size: 11px;
+  line-height: 1.25;
+}
+
+.sdeferred-insert {
+  min-height: 32px;
+  padding: 0 13px;
+  border: 1px solid var(--s-border);
+  border-radius: 12px;
+  color: var(--color-text);
+  background: var(--s-accent-soft);
+  cursor: pointer;
+  white-space: nowrap;
+  font: inherit;
+  font-size: 12px;
+}
+
+.sdeferred-insert:hover:not(:disabled),
+.sdeferred-insert:focus-visible {
+  border-color: var(--s-accent);
+  outline: none;
+}
+
+.sdeferred-insert:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.sdeferred-close {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--s-muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.sdeferred-close:hover {
+  color: var(--color-text);
+  background: var(--s-hair);
+}
+
+.sdeferred-close svg {
+  width: 14px;
+  height: 14px;
+}
+
 /* Notice: badge and title, in the pill and the Live panel. */
 .scard.cnotice {
   cursor: pointer;

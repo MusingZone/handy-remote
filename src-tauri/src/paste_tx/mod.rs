@@ -1,4 +1,4 @@
-//! Receipt-sequenced clipboard paste ("reliable paste", debug-gated).
+//! Receipt-sequenced clipboard paste.
 //!
 //! The legacy clipboard paste (`clipboard::paste_via_clipboard`) restores the
 //! previous clipboard after a fixed delay. The paste keystroke is only
@@ -7,20 +7,24 @@
 //! and the user gets their old clipboard pasted back (#502).
 //!
 //! This module instead publishes the transcript as a *lazy promise* and waits
-//! for the operating system to tell us that a consumer actually read the
-//! clipboard — a "receipt" — before restoring:
+//! for a read receipt plus target-specific UIA confirmation (Windows) before
+//! restoring:
 //!
 //! - Windows: delayed rendering (`SetClipboardData(CF_UNICODETEXT, NULL)`),
 //!   the owner window receives `WM_RENDERFORMAT` on read.
 //! - macOS: `declareTypes:owner:` with an owner object, the pasteboard calls
 //!   `pasteboard:provideDataForType:` on read.
 //!
-//! Two rules make the receipt trustworthy:
+//! Three rules keep the receipt conservative:
 //!
 //! 1. Only receipts observed *after* the paste chord was injected count. A
 //!    read before that is an eager third party (clipboard manager, antivirus)
 //!    reacting to the clipboard change itself.
-//! 2. Restoration only happens while we still own the clipboard
+//! 2. A receipt is not proof that the intended target consumed the paste.
+//!    On Windows, restoration additionally requires UIA text/value evidence
+//!    that the target changed and contains the transcript. Without that
+//!    observation, the clipboard text is retained and uncertainty is reported.
+//! 3. Restoration only happens while we still own the clipboard
 //!    (sequence number / changeCount unchanged, no ownership-lost event). If
 //!    the user copied something else in the meantime, their action wins.
 //!
@@ -52,10 +56,9 @@ use windows as platform;
 /// several times per paste (e.g. Chromium probe-then-read).
 pub(crate) const QUIET_PERIOD: Duration = Duration::from_millis(200);
 
-/// Upper bound on how long the transcript may occupy the clipboard before we
-/// restore regardless of receipts. Long enough that a realistically loaded
-/// target always gets to read first; short enough that a lost keystroke does
-/// not strand the transcript on the clipboard for long.
+/// Upper bound on how long a paste waits for target confirmation. A receipt is
+/// not itself target proof; without a target-specific confirmation the
+/// transcript stays on the clipboard instead of being restored away.
 pub(crate) const RESTORE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// When the chord could not be injected at all, no legitimate receipt can
@@ -73,6 +76,9 @@ pub(crate) struct TxState {
     pub injected_at: Option<Instant>,
     /// The chord could not be sent; short-circuit the wait.
     pub injection_failed: bool,
+    /// The target moved before or during the guarded injection. The caller
+    /// handles this as a diversion, not as an asynchronous paste failure.
+    pub guard_failed: bool,
     /// Times at which a consumer requested the clipboard data.
     pub receipts: Vec<Instant>,
     /// Someone else took clipboard ownership (user copied elsewhere, ...).
@@ -94,6 +100,7 @@ impl TxState {
             published_at: Instant::now(),
             injected_at: None,
             injection_failed: false,
+            guard_failed: false,
             receipts: Vec::new(),
             ownership_lost: false,
             cancelled: false,
@@ -134,10 +141,36 @@ pub(crate) enum WaitDecision {
     Finish,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardSettlement {
+    RestoreSnapshot,
+    KeepTranscript,
+    LeaveExternalChange,
+}
+
+pub(crate) fn clipboard_settlement(
+    ownership_lost: bool,
+    injection_failed: bool,
+    guard_failed: bool,
+    target_confirmed: bool,
+) -> ClipboardSettlement {
+    if ownership_lost {
+        ClipboardSettlement::LeaveExternalChange
+    } else if injection_failed || guard_failed || !target_confirmed {
+        ClipboardSettlement::KeepTranscript
+    } else {
+        ClipboardSettlement::RestoreSnapshot
+    }
+}
+
+pub(crate) fn target_delivery_confirmed(receipt: bool, target_check: Option<bool>) -> bool {
+    receipt && target_check == Some(true)
+}
+
 /// Pure decision: given the current transaction state, keep waiting for the
 /// target to read, or finish now. Both platform event loops call this.
 pub(crate) fn evaluate(state: &TxState, now: Instant) -> WaitDecision {
-    if state.ownership_lost || state.cancelled {
+    if state.ownership_lost || state.cancelled || state.guard_failed {
         return WaitDecision::Finish;
     }
     if let Some(last) = state.last_receipt_after_injection() {
@@ -191,24 +224,55 @@ pub(crate) fn send_chord(
 /// and chord injection have completed and the guarded restore (plus
 /// auto-submit) finishes asynchronously.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) struct ReliablePasteOptions {
+    pub(crate) auto_submit: bool,
+    pub(crate) auto_submit_key: crate::settings::AutoSubmitKey,
+    pub(crate) clipboard_handling: crate::settings::ClipboardHandling,
+    pub(crate) expected_clipboard_sequence: Option<u32>,
+    pub(crate) confirmation: Option<crate::clipboard::PasteConfirmation>,
+    pub(crate) guard: Option<crate::clipboard::PasteGuard>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReliablePasteAttempt {
+    Sent,
+    Diverted,
+    InjectionFailed,
+    Unconfirmed,
+}
+
+pub(crate) enum ReliablePasteStart {
+    Complete(ReliablePasteAttempt),
+    Waiting(std::sync::mpsc::Receiver<ReliablePasteAttempt>),
+}
+
+pub(crate) fn reliable_attempt(
+    _ownership_lost: bool,
+    injection_failed: bool,
+    guard_failed: bool,
+    target_confirmed: bool,
+) -> ReliablePasteAttempt {
+    if guard_failed {
+        ReliablePasteAttempt::Diverted
+    } else if injection_failed {
+        ReliablePasteAttempt::InjectionFailed
+    } else if target_confirmed {
+        ReliablePasteAttempt::Sent
+    } else {
+        ReliablePasteAttempt::Unconfirmed
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn try_reliable_paste(
     text: &str,
     app_handle: &tauri::AppHandle,
     paste_method: &crate::settings::PasteMethod,
     enigo: &mut enigo::Enigo,
-    auto_submit: bool,
-    auto_submit_key: crate::settings::AutoSubmitKey,
-    clipboard_handling: crate::settings::ClipboardHandling,
-) -> Result<(), String> {
-    platform::run(
-        text,
-        app_handle,
-        paste_method,
-        enigo,
-        auto_submit,
-        auto_submit_key,
-        clipboard_handling,
-    )
+    options: ReliablePasteOptions,
+) -> Result<ReliablePasteStart, String> {
+    platform::run(text, app_handle, paste_method, enigo, options)
 }
 
 #[cfg(test)]
@@ -279,5 +343,67 @@ mod tests {
         let mut s = state_after_publish(Duration::from_millis(10));
         s.ownership_lost = true;
         assert!(matches!(evaluate(&s, Instant::now()), WaitDecision::Finish));
+    }
+
+    #[test]
+    fn only_target_confirmed_delivery_restores_the_snapshot() {
+        assert_eq!(
+            clipboard_settlement(false, false, false, true),
+            ClipboardSettlement::RestoreSnapshot
+        );
+        for (injection_failed, guard_failed) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(
+                clipboard_settlement(false, injection_failed, guard_failed, false),
+                ClipboardSettlement::KeepTranscript
+            );
+        }
+    }
+
+    #[test]
+    fn external_clipboard_copy_always_wins() {
+        assert_eq!(
+            clipboard_settlement(true, false, false, true),
+            ClipboardSettlement::LeaveExternalChange
+        );
+    }
+
+    #[test]
+    fn an_unrelated_receipt_without_target_confirmation_keeps_text() {
+        assert_eq!(
+            clipboard_settlement(false, false, false, false),
+            ClipboardSettlement::KeepTranscript
+        );
+    }
+
+    #[test]
+    fn receipt_requires_observable_target_delivery() {
+        assert!(!target_delivery_confirmed(true, None));
+        assert!(target_delivery_confirmed(true, Some(true)));
+        assert!(!target_delivery_confirmed(true, Some(false)));
+        assert!(!target_delivery_confirmed(false, None));
+    }
+
+    #[test]
+    fn guarded_attempt_classifies_each_delivery_outcome() {
+        assert_eq!(
+            reliable_attempt(false, false, false, true),
+            ReliablePasteAttempt::Sent
+        );
+        assert_eq!(
+            reliable_attempt(false, false, true, false),
+            ReliablePasteAttempt::Diverted
+        );
+        assert_eq!(
+            reliable_attempt(false, true, false, false),
+            ReliablePasteAttempt::InjectionFailed
+        );
+        assert_eq!(
+            reliable_attempt(false, false, false, false),
+            ReliablePasteAttempt::Unconfirmed
+        );
+        assert_eq!(
+            reliable_attempt(true, false, false, true),
+            ReliablePasteAttempt::Sent
+        );
     }
 }
